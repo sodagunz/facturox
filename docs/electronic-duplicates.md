@@ -1,6 +1,6 @@
 # Electronic duplicates: what each sale must be able to archive
 
-Checked 2026-12-01 against ARCA's online library. This is design research, not legal advice, and **not approval to launch**. Each section says whether it is verified text, interpretation or pending. Recheck it before [ticket 11](../.agents/plans/backlog/11-durable-recovery-and-fiscal-intent.md) and again before launch.
+Checked 2026-12-01 against ARCA's online library. This is design research, not legal advice, and **not approval to launch**. Each section says whether it is verified text, interpretation or pending. Recheck it before [ticket 11](../.agents/plans/done/11-durable-recovery-and-fiscal-intent.md) and again before launch.
 
 **Working assumption:** the shop must produce these duplicates. Design for that until the operator has written confirmation that it does not.
 

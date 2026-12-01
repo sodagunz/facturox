@@ -85,7 +85,11 @@ fn subscription(_: &App) -> Subscription<Message> {
 /// Returns errors from the windowing or rendering backend.
 pub fn run() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
-        .title("Facturox")
+        .title(if state::INVOICING_AVAILABLE {
+            "Facturox (debug)"
+        } else {
+            "Facturox"
+        })
         .theme(|app: &App| view::palette::theme(app.dark))
         .subscription(subscription)
         .run()

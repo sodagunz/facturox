@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO fiscal_status(order_sequence,latest_sequence,stage) VALUES(?,?,?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "2c8e36d05956ce8619f00dd0cda90a3df1d4f42ac3123cf6f525aa0a4203bd21"
+}

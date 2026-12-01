@@ -1,6 +1,6 @@
 # Checkout event model
 
-Design from [ticket 09](../.agents/plans/done/09-domain-and-event-model.md), agreed 2026-12-01. Ticket 10's order and payment method are implemented; the fiscal, return and print parts are not. **Confirmed scope: whole units only; an order total must be positive.** Cash, Card and MP are the requested methods. Cash, Card and MP are order metadata only; payment processing and confirmation are out of scope.
+Design from [ticket 09](../.agents/plans/done/09-domain-and-event-model.md), agreed 2026-12-01. The order, payment method, fiscal intent, and request and recovery steps are implemented with a fake service; real ARCA requests, returns and printing are not. [Fiscal log](database.md#fiscal-log) describes current behavior: preparing and dispatching are one step, and an unavailable lookup stays Uncertain. **Confirmed scope: whole units only; an order total must be positive.** Cash, Card and MP are the requested methods. Cash, Card and MP are order metadata only; payment processing and confirmation are out of scope.
 
 ## What commits together
 
@@ -44,7 +44,7 @@ Require unique nonempty lines, positive quantities, checked integer-centavo arit
 |---|---|---|
 | Create product / Inventory | `ProductCreated`, optional `ProductQuantityAdjusted` with opening delta | Catalog and opening quantity together |
 | Adjust quantity / Inventory | `ProductQuantityAdjusted`: product ID, signed delta, reason if supplied | Checked nonnegative balance |
-| Commit order / Inventory + checkout service | `OrderCommitted`: ID, captured lines, method, recording time; linked `FiscalIntentRecorded` from 11 | History and quantity changes, one pending obligation per sale |
+| Commit order / Inventory + checkout service | `OrderCommitted`: ID, captured lines, method, recording time; linked `IntentRecorded` from 11 | History and quantity changes, one pending obligation per sale |
 | Prepare and dispatch / fiscal workflow | `FiscalRequestPrepared`: intent/attempt IDs, exact request, proposed voucher identity; `FiscalDispatchStarted` before I/O | Durable evidence for lookup and restart |
 | Record fiscal outcome / fiscal workflow | Authorized, definitively rejected or uncertain; retain attempt and evidence | Backlog or immutable authorized document |
 | Record return / Inventory + returns service | `ReturnRecorded`: original order/lines, quantities, disposition, reason | Cap cumulative returns; add back only resaleable items; track correction work |

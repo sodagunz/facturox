@@ -4,6 +4,7 @@
 use crate::{
     domain::{Command, Event, Order, OrderLine, PaymentMethod, Product},
     error::StorageError,
+    fiscal::{Authorization, AuthorizationSource, FiscalEvent, FiscalFact},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
@@ -77,6 +78,111 @@ enum StoredCommand {
     },
 }
 
+#[derive(Serialize, Deserialize)]
+enum StoredAuthorizationSource {
+    Fake,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum StoredFiscalFact {
+    IntentRecorded,
+    DispatchStarted {
+        total: i64,
+    },
+    NotSent {
+        attempt: i64,
+        reason: String,
+    },
+    Uncertain {
+        attempt: i64,
+        reason: String,
+    },
+    NeedsAttention {
+        attempt: i64,
+        reason: String,
+    },
+    Rejected {
+        attempt: i64,
+        reason: String,
+    },
+    Authorized {
+        attempt: i64,
+        code: String,
+        source: StoredAuthorizationSource,
+    },
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredFiscalEvent {
+    order_id: String,
+    fact: StoredFiscalFact,
+}
+
+impl From<FiscalEvent> for StoredFiscalEvent {
+    fn from(FiscalEvent { order_id, fact }: FiscalEvent) -> Self {
+        let fact = match fact {
+            FiscalFact::IntentRecorded => StoredFiscalFact::IntentRecorded,
+            FiscalFact::DispatchStarted { total } => StoredFiscalFact::DispatchStarted { total },
+            FiscalFact::NotSent { attempt, reason } => {
+                StoredFiscalFact::NotSent { attempt, reason }
+            }
+            FiscalFact::Uncertain { attempt, reason } => {
+                StoredFiscalFact::Uncertain { attempt, reason }
+            }
+            FiscalFact::NeedsAttention { attempt, reason } => {
+                StoredFiscalFact::NeedsAttention { attempt, reason }
+            }
+            FiscalFact::Rejected { attempt, reason } => {
+                StoredFiscalFact::Rejected { attempt, reason }
+            }
+            FiscalFact::Authorized {
+                attempt,
+                authorization: Authorization { code, source },
+            } => StoredFiscalFact::Authorized {
+                attempt,
+                code,
+                source: match source {
+                    AuthorizationSource::Fake => StoredAuthorizationSource::Fake,
+                },
+            },
+        };
+        Self { order_id, fact }
+    }
+}
+impl From<StoredFiscalEvent> for FiscalEvent {
+    fn from(StoredFiscalEvent { order_id, fact }: StoredFiscalEvent) -> Self {
+        let fact = match fact {
+            StoredFiscalFact::IntentRecorded => FiscalFact::IntentRecorded,
+            StoredFiscalFact::DispatchStarted { total } => FiscalFact::DispatchStarted { total },
+            StoredFiscalFact::NotSent { attempt, reason } => {
+                FiscalFact::NotSent { attempt, reason }
+            }
+            StoredFiscalFact::Uncertain { attempt, reason } => {
+                FiscalFact::Uncertain { attempt, reason }
+            }
+            StoredFiscalFact::NeedsAttention { attempt, reason } => {
+                FiscalFact::NeedsAttention { attempt, reason }
+            }
+            StoredFiscalFact::Rejected { attempt, reason } => {
+                FiscalFact::Rejected { attempt, reason }
+            }
+            StoredFiscalFact::Authorized {
+                attempt,
+                code,
+                source,
+            } => FiscalFact::Authorized {
+                attempt,
+                authorization: Authorization {
+                    code,
+                    source: match source {
+                        StoredAuthorizationSource::Fake => AuthorizationSource::Fake,
+                    },
+                },
+            },
+        };
+        Self { order_id, fact }
+    }
+}
 impl From<Product> for StoredProduct {
     fn from(product: Product) -> Self {
         let Product {
@@ -291,6 +397,12 @@ pub fn encode_event(event: &Event) -> Result<String, StorageError> {
 pub fn decode_event(json: &str) -> Result<Event, StorageError> {
     decode::<StoredEvent>(json).map(Event::from)
 }
+pub fn encode_fiscal_event(event: &FiscalEvent) -> Result<String, StorageError> {
+    encode(&StoredFiscalEvent::from(event.clone()))
+}
+pub fn decode_fiscal_event(json: &str) -> Result<FiscalEvent, StorageError> {
+    decode::<StoredFiscalEvent>(json).map(FiscalEvent::from)
+}
 pub fn encode_command(command: &Command) -> Result<String, StorageError> {
     encode(&StoredCommand::from(command.clone()))
 }
@@ -317,6 +429,16 @@ mod tests {
         r#"{"CreateProduct":{"product":{"id":"p","name":"Tea","barcode":null,"price":100},"opening_quantity":3}}"#,
         r#"{"AdjustProductQuantity":{"product_id":"p","delta":5,"reason":null}}"#,
         r#"{"CommitOrder":{"id":"o","lines":[{"product_id":"p","name":"Tea","unit_price":100,"quantity":2}],"payment_method":"Mp"}}"#,
+    ];
+
+    const FISCAL_EVENTS: [&str; 7] = [
+        r#"{"order_id":"o","fact":"IntentRecorded"}"#,
+        r#"{"order_id":"o","fact":{"DispatchStarted":{"total":200}}}"#,
+        r#"{"order_id":"o","fact":{"NotSent":{"attempt":2,"reason":"r"}}}"#,
+        r#"{"order_id":"o","fact":{"Uncertain":{"attempt":2,"reason":"r"}}}"#,
+        r#"{"order_id":"o","fact":{"NeedsAttention":{"attempt":2,"reason":"r"}}}"#,
+        r#"{"order_id":"o","fact":{"Rejected":{"attempt":2,"reason":"r"}}}"#,
+        r#"{"order_id":"o","fact":{"Authorized":{"attempt":2,"code":"FAKE-2","source":"Fake"}}}"#,
     ];
 
     #[test]
@@ -396,6 +518,15 @@ mod tests {
                 assert!(!decodes(&missing.to_string()), "accepted {missing}");
             }
         }
+    }
+    #[test]
+    fn saved_fiscal_examples_are_stable_and_strict() {
+        for json in FISCAL_EVENTS {
+            let event = decode_fiscal_event(json).unwrap();
+            assert_eq!(encode_fiscal_event(&event).unwrap(), json);
+            assert_strict(json, |json| decode_fiscal_event(json).is_ok());
+        }
+        assert!(decode_fiscal_event(&FISCAL_EVENTS[6].replace("\"Fake\"", "\"Real\"")).is_err());
     }
     #[test]
     fn payment_methods_have_fixed_names_and_unknown_ones_are_rejected() {

@@ -12,6 +12,12 @@ Verify taxpayer/activity/Factura C eligibility, points of sale, certificate dele
 
 Implement the verified archive format with deterministic fixtures and a validator/round-trip test. Capture required evidence before sending fiscal requests; never retrofit missing mandatory data by inventing it. Treat backup and statutory archive as related but different requirements.
 
+**Cash register:** the app does not send Cash automatically, because a separate register is expected to issue and report those sales (ticket 11, decision 3). Before real sales:
+- Confirm the register exists, is an authorized fiscal controller for this taxpayer, and reports as required. Confirm that this shop may use it alongside web-service invoicing, with separate points of sale. The brief says RG 4290 arts. 6–7 allow both; recheck this for the shop.
+- Record and reconcile its receipt for each cash sale. Check regularly for cash sales with no document and for sales with two.
+- Write the procedure for when it is down, including what to do if it may have issued a receipt.
+- **If any of this cannot be confirmed, send Cash automatically like Card and MP, or block launch.**
+
 ## B. Safe invoice output and hardware
 
 Render only persisted authorized document snapshots with verified mandatory fields and QR. Separate conspicuous non-fiscal/pending output; it must never look authorized. Persist print jobs and attempts separately from authorization. Retry/reprint the same immutable document, never reissue. A lost printer acknowledgement may mean a physical duplicate; show that uncertainty and copy status rather than claiming exactly-once paper output.

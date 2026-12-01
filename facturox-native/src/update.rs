@@ -1,12 +1,13 @@
 use crate::{
     Draft,
-    messages::{BackendHandle, Loaded, Message, ReadState},
-    state::{App, Field, Screen},
+    messages::{BackendHandle, InvoicePass, Loaded, Message, ReadState},
+    state::{App, Field, INVOICING_AVAILABLE, Invoicing, Screen},
 };
 use facturox_core::{
     backend::{Backend, Receipt, RecordedOrder, Request},
     domain::{Command, Event, Product},
     error::{ExecuteError, StorageError},
+    fiscal::FiscalStatus,
 };
 use iced::{Task, widget};
 
@@ -66,6 +67,7 @@ async fn read_state(backend: &Backend) -> Result<ReadState, StorageError> {
     Ok((
         backend.snapshot().await?,
         backend.order_history(None).await?,
+        backend.fiscal_backlog().await?,
     ))
 }
 
@@ -110,6 +112,49 @@ impl App {
             Message::Synchronized(token, result)
         })
     }
+    /// Run one invoicing pass, or send one order an operator confirmed. Then
+    /// read the statuses and counts back from storage rather than guessing them.
+    fn invoice(&mut self, send: Option<i64>) -> Task<Message> {
+        let Some(backend) = self.backend.clone() else {
+            return Task::none();
+        };
+        if !self.invoicing_idle() {
+            self.invoicing = Invoicing::RunningThenAgain;
+            return Task::none();
+        }
+        self.invoicing = Invoicing::Running;
+        let oldest = self.history.orders.last().map_or(i64::MAX, |o| o.sequence);
+        #[cfg(debug_assertions)]
+        let mode = self.fake_mode;
+        Task::perform(
+            async move {
+                #[cfg(debug_assertions)]
+                let outcome = match facturox_core::fake_arca::FakeArca::open_default(mode) {
+                    Ok(arca) => match send {
+                        Some(order) => backend.send_invoice(&arca, order).await,
+                        None => backend.process_invoices(&arca).await,
+                    },
+                    Err(error) => Err(error),
+                };
+                #[cfg(not(debug_assertions))]
+                let outcome = {
+                    let _ = send;
+                    Ok(())
+                };
+                let read = async {
+                    Ok((
+                        backend.fiscal_statuses(oldest).await?,
+                        backend.fiscal_backlog().await?,
+                    ))
+                };
+                InvoicePass {
+                    outcome,
+                    read: read.await,
+                }
+            },
+            Message::InvoicesChecked,
+        )
+    }
     fn committed(&mut self, receipt: &Receipt, request: &Request) -> bool {
         // A successful backend result is definitive even if this read model is stale.
         match request.command {
@@ -142,6 +187,7 @@ impl App {
                 orders.push(RecordedOrder {
                     sequence: envelope.sequence,
                     order: order.clone(),
+                    status: FiscalStatus::Pending { reason: None },
                 });
             }
         }
@@ -193,14 +239,15 @@ impl App {
                     Ok(loaded) => {
                         let backend = loaded.backend.0;
                         if backend.rebuilt_on_open() {
-                            self.error = "The order history index was damaged and has been rebuilt from recorded events. No recorded sale was changed. Please report this.".into();
+                            self.error = "The order history or pending invoice list was damaged and has been rebuilt from recorded events. No recorded sale was changed. Please report this.".into();
                         } else {
                             self.error.clear();
                         }
                         self.backend = Some(backend);
-                        (self.inventory, self.history) = loaded.read;
+                        (self.inventory, self.history, self.backlog) = loaded.read;
                         self.company = loaded.company;
                         self.dark = loaded.dark;
+                        return self.invoice(None);
                     }
                     Err(error) => self.error = error.to_string(),
                 }
@@ -217,6 +264,9 @@ impl App {
                                 return self.synchronize();
                             }
                             self.error.clear();
+                            if matches!(request.command, Command::CommitOrder { .. }) {
+                                return self.invoice(None);
+                            }
                         }
                     }
                     // Nothing is recorded: keep the draft or form and unlock.
@@ -241,10 +291,11 @@ impl App {
                 self.active = None;
                 match result {
                     Ok(read) => {
-                        (self.inventory, self.history) = read;
+                        (self.inventory, self.history, self.backlog) = read;
                         self.history_error.clear();
                         self.stale = false;
                         self.error.clear();
+                        return self.invoice(None);
                     }
                     Err(error) => {
                         self.error = format!(
@@ -271,6 +322,10 @@ impl App {
                     Ok(page) => {
                         self.history.orders.extend(page.orders);
                         self.history.older_before = page.older_before;
+                        // A running pass does not cover the orders just loaded.
+                        if !self.invoicing_idle() {
+                            self.invoicing = Invoicing::RunningThenAgain;
+                        }
                         self.history_error.clear();
                     }
                     Err(error) => {
@@ -278,6 +333,49 @@ impl App {
                     }
                 }
             }
+            #[cfg(debug_assertions)]
+            Message::CheckInvoices => return self.invoice(None),
+            Message::AskInvoice(order) if self.invoicing_idle() => self.confirming = Some(order),
+            Message::CancelInvoice => self.confirming = None,
+            Message::SendInvoice(order)
+                if INVOICING_AVAILABLE
+                    && self.invoicing_idle()
+                    && self.confirming == Some(order) =>
+            {
+                self.confirming = None;
+                return self.invoice(Some(order));
+            }
+            Message::InvoicesChecked(pass) if !self.invoicing_idle() => {
+                let again = self.invoicing == Invoicing::RunningThenAgain;
+                self.invoicing = Invoicing::Idle;
+                self.invoice_error.clear();
+                match pass.read {
+                    Ok((statuses, backlog)) => {
+                        for (sequence, status) in statuses {
+                            if let Some(recorded) = self
+                                .history
+                                .orders
+                                .iter_mut()
+                                .find(|recorded| recorded.sequence == sequence)
+                            {
+                                recorded.status = status;
+                            }
+                        }
+                        self.backlog = backlog;
+                    }
+                    Err(error) => {
+                        self.invoice_error = format!("Invoice status may be out of date. {error}");
+                    }
+                }
+                if let Err(error) = pass.outcome {
+                    self.invoice_error = format!("Invoicing stopped. {error}");
+                }
+                if again {
+                    return self.invoice(None);
+                }
+            }
+            #[cfg(debug_assertions)]
+            Message::SelectFake(mode) => self.fake_mode = mode,
             Message::CompanySaved(token, result) if self.active == Some(token) => {
                 self.active = None;
                 match result {

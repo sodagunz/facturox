@@ -9,15 +9,15 @@ use crate::{
 };
 use sqlx::{Connection, SqliteConnection};
 /// Remove the append-only guards so a test can damage recorded history.
-async fn allow_history_edits(connection: &mut SqliteConnection) {
+pub(super) async fn allow_history_edits(connection: &mut SqliteConnection) {
     sqlx::raw_sql(
-        "DROP TRIGGER inventory_events_no_update; DROP TRIGGER inventory_events_no_delete; DROP TRIGGER inventory_events_append; DROP TRIGGER inventory_commands_no_update; DROP TRIGGER inventory_commands_no_delete;",
+        "DROP TRIGGER inventory_events_no_update; DROP TRIGGER inventory_events_no_delete; DROP TRIGGER inventory_events_append; DROP TRIGGER inventory_commands_no_update; DROP TRIGGER inventory_commands_no_delete; DROP TRIGGER fiscal_events_no_update; DROP TRIGGER fiscal_events_no_delete;",
     )
     .execute(connection)
     .await
     .unwrap();
 }
-async fn run_sql(backend: &Backend, sql: &'static str) -> Result<(), sqlx::Error> {
+pub(super) async fn run_sql(backend: &Backend, sql: &'static str) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(sql)
         .execute(&mut backend.state.lock().await.connection)
         .await
@@ -31,19 +31,19 @@ fn product() -> Product {
         price: 100,
     }
 }
-fn create() -> Command {
+pub(super) fn create() -> Command {
     Command::CreateProduct {
         product: product(),
         opening_quantity: 3,
     }
 }
-fn request(id: &str, command: Command) -> Request {
+pub(super) fn request(id: &str, command: Command) -> Request {
     Request {
         operation_id: id.into(),
         command,
     }
 }
-fn order() -> Command {
+pub(super) fn order() -> Command {
     Command::CommitOrder {
         id: "order".into(),
         lines: vec![OrderLine {
@@ -296,8 +296,12 @@ async fn failed_batch_rolls_back_events_index_and_identity() {
         ("IGNORE", "inventory_events"),
         ("ABORT,'injected failure'", "orders"),
         ("IGNORE", "orders"),
+        ("ABORT,'injected failure'", "fiscal_events"),
+        ("IGNORE", "fiscal_events"),
+        ("ABORT,'injected failure'", "fiscal_status"),
+        ("IGNORE", "fiscal_status"),
     ] {
-        let (id, command) = if target == "orders" {
+        let (id, command) = if ["orders", "fiscal_events", "fiscal_status"].contains(&target) {
             // Committed on the first pass and read back as a retry on the second.
             b.execute(request("create", create())).await.unwrap();
             ("order", order())
@@ -318,6 +322,7 @@ async fn failed_batch_rolls_back_events_index_and_identity() {
         run_sql(&b, "DROP TRIGGER inject").await.unwrap();
         assert_eq!(b.snapshot().await.unwrap(), before);
         assert_eq!(b.order_history(None).await.unwrap().orders, []);
+        assert_eq!(b.fiscal_backlog().await.unwrap().cash_unconfirmed, 0);
         let mut state = b.state.lock().await;
         let events = sqlx::query_scalar!("SELECT count(*) FROM inventory_events")
             .fetch_one(&mut state.connection)
@@ -329,6 +334,11 @@ async fn failed_batch_rolls_back_events_index_and_identity() {
             .await
             .unwrap();
         assert_eq!(commands, i64::from(before.sequence() > 0));
+        let intents = sqlx::query_scalar!("SELECT count(*) FROM fiscal_events")
+            .fetch_one(&mut state.connection)
+            .await
+            .unwrap();
+        assert_eq!(intents, 0);
     }
     let receipt = b.execute(request("order", order())).await.unwrap();
     assert_eq!(receipt.sequence, 3);
@@ -618,15 +628,24 @@ fn crash_child() {
         .unwrap();
     runtime.block_on(async {
         let b = Backend::open(std::path::PathBuf::from(path)).await.unwrap();
+        b.execute(request("create", create())).await.unwrap();
         if committed {
-            b.execute(request("create",create())).await.unwrap();
+            b.execute(request("order", order())).await.unwrap();
             std::fs::write(marker, b"ready").unwrap();
             std::future::pending::<()>().await;
         } else {
-            let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
-            let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
-            let payload = crate::stored::encode_event(&Event::ProductCreated(product())).unwrap();
-            sqlx::query!("INSERT INTO inventory_events(sequence,payload,occurred_at,operation_id) VALUES(1,jsonb(?),0,'uncommitted')",payload).execute(&mut *tx).await.unwrap();
+            // Every checkout write has run, including the intent, but not COMMIT.
+            let mut state = b.state.lock().await;
+            let cached = state.inventory.clone();
+            let mut tx = state
+                .connection
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .unwrap();
+            let prepared = super::prepare(&mut tx, &cached, &request("order", order()))
+                .await
+                .unwrap();
+            assert!(matches!(prepared, super::Prepared::Staged { .. }));
             std::fs::write(marker, b"ready").unwrap();
             std::future::pending::<()>().await;
         }
@@ -670,17 +689,19 @@ fn abrupt_process_termination_preserves_only_committed_batches() {
         runtime.block_on(async {
             let b = Backend::open(&path).await.unwrap();
             let snapshot = b.snapshot().await.unwrap();
-            assert_eq!(snapshot.sequence(), if committed { 2 } else { 0 });
-            assert_eq!(snapshot.products().len(), usize::from(committed));
-            if committed {
-                assert_eq!(
-                    b.execute(request("create", create()))
-                        .await
-                        .unwrap()
-                        .sequence,
-                    2
-                );
-            }
+            assert_eq!(snapshot.sequence(), if committed { 3 } else { 2 });
+            assert_eq!(snapshot.quantity("p"), Some(if committed { 2 } else { 3 }));
+            let recorded = usize::from(committed);
+            assert_eq!(b.order_history(None).await.unwrap().orders.len(), recorded);
+            assert_eq!(
+                b.fiscal_backlog().await.unwrap().cash_unconfirmed,
+                i64::from(committed)
+            );
+            // The same request ends with one sale, one deduction and one intent.
+            let receipt = b.execute(request("order", order())).await.unwrap();
+            assert_eq!(receipt.sequence, 3);
+            assert_eq!(b.snapshot().await.unwrap().quantity("p"), Some(2));
+            assert_eq!(b.fiscal_backlog().await.unwrap().cash_unconfirmed, 1);
         });
     }
 }
@@ -742,14 +763,19 @@ async fn recorded_history_rejects_edits() {
         .await
         .unwrap();
     b.execute(request("create", create())).await.unwrap();
+    b.execute(request("order", order())).await.unwrap();
     for sql in [
         "UPDATE inventory_events SET occurred_at=0",
         "DELETE FROM inventory_events WHERE sequence=2",
         "INSERT OR REPLACE INTO inventory_events VALUES(2,jsonb('{}'),0,'create')",
-        "INSERT INTO inventory_events VALUES(4,jsonb('{}'),0,'create')",
+        "INSERT INTO inventory_events VALUES(5,jsonb('{}'),0,'create')",
         "UPDATE inventory_commands SET command='{}'",
         "DELETE FROM inventory_commands",
         "INSERT OR REPLACE INTO inventory_commands VALUES('create','{}',1,2)",
+        "UPDATE fiscal_events SET occurred_at=0",
+        "DELETE FROM fiscal_events",
+        "INSERT OR REPLACE INTO fiscal_events VALUES(1,jsonb('{}'),0)",
+        "INSERT INTO fiscal_events VALUES(3,jsonb('{}'),0)",
     ] {
         let error = run_sql(&b, sql).await.unwrap_err().to_string();
         assert!(error.contains("append"), "{sql}: {error}");
@@ -760,8 +786,8 @@ async fn recorded_history_rejects_edits() {
 async fn commands_and_events_must_match_on_open() {
     for damage in [
         // A whole tail batch, part of a batch, a lost command and a wrong range.
-        "DELETE FROM orders; DELETE FROM inventory_events WHERE sequence=3",
-        "DELETE FROM orders; DELETE FROM inventory_events WHERE sequence>1; DELETE FROM inventory_commands WHERE id='order'",
+        "DELETE FROM fiscal_status; DELETE FROM orders; DELETE FROM inventory_events WHERE sequence=3",
+        "DELETE FROM fiscal_status; DELETE FROM orders; DELETE FROM inventory_events WHERE sequence>1; DELETE FROM inventory_commands WHERE id='order'",
         "PRAGMA foreign_keys=OFF; DELETE FROM inventory_commands WHERE id='order'",
         "UPDATE inventory_commands SET last_sequence=9 WHERE id='order'",
         "UPDATE inventory_commands SET first_sequence=2 WHERE id='order'",
@@ -826,6 +852,8 @@ async fn damaged_order_index_is_rebuilt_on_open_and_reported() {
         "DELETE FROM orders",
         "UPDATE orders SET id='other'",
         "INSERT INTO orders(sequence,id) VALUES(1,'extra')",
+        "DELETE FROM fiscal_status",
+        "UPDATE fiscal_status SET stage='authorized'",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.sqlite");
@@ -843,6 +871,7 @@ async fn damaged_order_index_is_rebuilt_on_open_and_reported() {
         let reopened = Backend::open(&path).await.unwrap();
         assert!(reopened.rebuilt_on_open());
         assert_eq!(reopened.order_history(None).await.unwrap(), expected);
+        assert_eq!(reopened.fiscal_backlog().await.unwrap().cash_unconfirmed, 1);
         assert!(!Backend::open(&path).await.unwrap().rebuilt_on_open());
     }
 }
@@ -861,7 +890,7 @@ async fn duplicate_order_ids_are_rejected_and_corrupt_in_history() {
     assert_eq!(b.snapshot().await.unwrap().quantity("p"), Some(2));
     run_sql(
         &b,
-        "BEGIN; INSERT INTO inventory_events SELECT 4,payload,occurred_at,'second' FROM inventory_events WHERE sequence=3; INSERT INTO inventory_commands SELECT 'second',command,4,4 FROM inventory_commands WHERE id='order'; COMMIT;",
+        "BEGIN; INSERT INTO inventory_events SELECT 4,payload,occurred_at,'second' FROM inventory_events WHERE sequence=3; INSERT INTO inventory_commands SELECT 'second',command,4,4 FROM inventory_commands WHERE id='order'; INSERT INTO fiscal_events SELECT 2,payload,occurred_at FROM fiscal_events; COMMIT;",
     )
     .await
     .unwrap();
@@ -1050,4 +1079,90 @@ async fn adjustment_reasons_are_limited_for_commands_but_not_replay() {
         b.execute(request(id, adjust(reason))).await.unwrap();
     }
     assert_eq!(b.snapshot().await.unwrap().quantity("p"), Some(5));
+}
+
+#[tokio::test]
+async fn every_payment_method_records_exactly_one_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("intent.sqlite");
+    let b = Backend::open(&path).await.unwrap();
+    b.execute(request("create", create())).await.unwrap();
+    assert_eq!(
+        b.fiscal_backlog().await.unwrap(),
+        super::FiscalBacklog::default()
+    );
+    let mut first_at = None;
+    for (method, cash_unconfirmed, queued) in [
+        (PaymentMethod::Cash, 1, 0),
+        (PaymentMethod::Card, 1, 1),
+        (PaymentMethod::Mp, 1, 2),
+    ] {
+        let name = format!("{method:?}");
+        let checkout = request(
+            &name,
+            match order() {
+                Command::CommitOrder { lines, .. } => Command::CommitOrder {
+                    id: name.clone(),
+                    lines,
+                    payment_method: method,
+                },
+                other => other,
+            },
+        );
+        let receipt = b.execute(checkout.clone()).await.unwrap();
+        assert_eq!(b.execute(checkout).await.unwrap(), receipt);
+        let recorded_at = receipt.events.first().unwrap().occurred_at;
+        let expected = super::FiscalBacklog {
+            queued,
+            cash_unconfirmed,
+            rejected: 0,
+            oldest_at: Some(*first_at.get_or_insert(recorded_at)),
+        };
+        assert_eq!(b.fiscal_backlog().await.unwrap(), expected);
+    }
+    let before = b.fiscal_backlog().await.unwrap();
+    // A rejected sale (no stock left) leaves no obligation behind.
+    assert!(b.execute(request("rejected", order())).await.is_err());
+    b.rebuild_projections().await.unwrap();
+    drop(b);
+    let reopened = Backend::open(&path).await.unwrap();
+    assert!(!reopened.rebuilt_on_open());
+    assert_eq!(reopened.fiscal_backlog().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn intents_must_match_orders_on_open() {
+    for damage in [
+        "DELETE FROM fiscal_status; DELETE FROM fiscal_events",
+        "INSERT INTO fiscal_events SELECT 2,payload,occurred_at FROM fiscal_events",
+        r#"UPDATE fiscal_events SET payload=jsonb('{"order_id":"other","fact":"IntentRecorded"}')"#,
+        "UPDATE fiscal_events SET payload=jsonb('{}')",
+        "UPDATE fiscal_events SET payload=x'00ff'",
+        "UPDATE fiscal_events SET occurred_at=0",
+        "DELETE FROM fiscal_status; UPDATE fiscal_events SET sequence=2",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intents.sqlite");
+        let b = Backend::open(&path).await.unwrap();
+        b.execute(request("create", create())).await.unwrap();
+        b.execute(request("order", order())).await.unwrap();
+        allow_history_edits(&mut b.state.lock().await.connection).await;
+        run_sql(&b, damage).await.unwrap();
+        // Lost obligations are corruption, never something a rebuild may invent.
+        assert!(
+            matches!(b.rebuild_projections().await, Err(StorageError::Corrupt(_))),
+            "{damage}"
+        );
+        drop(b);
+        assert!(
+            matches!(Backend::open(&path).await, Err(StorageError::Corrupt(_))),
+            "{damage}"
+        );
+    }
+}
+
+#[test]
+fn debug_and_release_builds_use_different_folders() {
+    assert_eq!(super::data_folder(true), "facturox-dev");
+    assert_eq!(super::data_folder(false), "facturox");
 }

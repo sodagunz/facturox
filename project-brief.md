@@ -18,6 +18,8 @@ Developer is an Argentine citizen living outside Argentina, building/supporting 
 
 ## 2. Non-negotiable goals
 
+**Update 2026-12-01:** the owner expects a separate cash register to issue and report cash sales, so this app sends only Card and MP automatically. Goal 1 still applies to every sale. The register is not confirmed, and recording its receipts is required before real sales. See ticket 11, decision 3, and ticket 14.
+
 1. **No deliberate fiscal noncompliance**: every completed sale requiring documentation must enter the appropriate legal issuance flow, regardless of cash/card payment method. A separate non-fiscal printer may print orders, internal tickets or copies, not serve as a hidden unreported sales ledger.
 2. **No silent loss or duplication of fiscal transactions**: persist intent before network calls; handle uncertain ARCA outcomes via authoritative lookups and deterministic reconciliation.
 3. **Local operation and explicit failure limits**: application business functions use an embedded local database; if the app fails but Internet/ARCA work, the operator can use Comprobantes en Línea. During full Internet/ARCA outages, locally recorded transactions await later invoicing: this is an **explicitly accepted compliance gap**, not lawful offline fiscal issuance. No claim of uninterrupted legally compliant sales during those outages.

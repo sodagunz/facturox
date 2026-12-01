@@ -8,6 +8,7 @@ use facturox_core::{
     backend::{Receipt, Request},
     domain::{Command, CommandError, PaymentMethod, Product},
     error::{ExecuteError, Rejection, SettingsError, StorageError},
+    fiscal::FiscalStatus,
 };
 fn pending() -> App {
     App {
@@ -317,7 +318,12 @@ async fn receipt_gap_automatically_synchronizes_and_never_restores_confirmed_dra
     assert_eq!(app.update(Message::Checkout).units(), 0);
     let inventory = backend.snapshot().await.unwrap();
     let history = backend.order_history(None).await.unwrap();
-    let _ = app.update(Message::Synchronized(token, Ok((inventory, history))));
+    let backlog = backend.fiscal_backlog().await.unwrap();
+    let _ = app.update(Message::Synchronized(
+        token,
+        Ok((inventory, history, backlog)),
+    ));
+    assert_eq!(app.backlog.cash_unconfirmed, 1);
     assert!(app.editable());
     assert_eq!(app.error, "");
     assert_eq!(
@@ -588,6 +594,7 @@ async fn older_orders_load_while_locked_without_hiding_the_warning() {
             payment_method: PaymentMethod::Cash,
             created_at: 0,
         },
+        status: FiscalStatus::Pending { reason: None },
     };
     let mut app = pending();
     app.backend = Some(
@@ -742,6 +749,9 @@ async fn checkout_requires_a_method_and_freezes_the_submitted_one() {
     assert_eq!(app.draft.payment_method, None);
     let recorded = &app.history.orders.first().unwrap().order;
     assert_eq!(recorded.payment_method, PaymentMethod::Mp);
+    // A saved sale starts an invoicing pass, which must not lock checkout.
+    assert!(!app.invoicing_idle());
+    assert!(app.editable());
 }
 
 #[test]
@@ -761,4 +771,79 @@ fn payment_shortcuts_ignore_modified_keys() {
         Some(Message::Focus(true))
     ));
     assert!(shortcut(&Key::Named(Named::Enter), Modifiers::empty()).is_none());
+}
+
+#[cfg(debug_assertions)]
+fn recorded(sequence: i64, payment_method: PaymentMethod) -> facturox_core::backend::RecordedOrder {
+    facturox_core::backend::RecordedOrder {
+        sequence,
+        order: facturox_core::domain::Order {
+            id: sequence.to_string(),
+            lines: vec![],
+            payment_method,
+            created_at: 0,
+        },
+        status: FiscalStatus::Pending { reason: None },
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn invoice_requests_need_confirmation_and_one_pass_runs_at_a_time() {
+    use crate::{messages::InvoicePass, state::Invoicing};
+    use facturox_core::backend::{Backend, FiscalBacklog};
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::open(directory.path().join("test.sqlite"))
+        .await
+        .unwrap();
+    let mut app = App {
+        backend: Some(backend),
+        ..App::default()
+    };
+    app.history.orders = vec![
+        recorded(9, PaymentMethod::Cash),
+        recorded(4, PaymentMethod::Cash),
+    ];
+    // Nothing is sent without confirming that same order.
+    assert_eq!(app.update(Message::SendInvoice(9)).units(), 0);
+    let _ = app.update(Message::AskInvoice(4));
+    assert_eq!(app.update(Message::SendInvoice(9)).units(), 0);
+    let _ = app.update(Message::CancelInvoice);
+    assert_eq!(app.update(Message::SendInvoice(4)).units(), 0);
+    let _ = app.update(Message::AskInvoice(9));
+    assert_eq!(app.update(Message::SendInvoice(9)).units(), 1);
+    assert_eq!(app.confirming, None);
+    assert!(!app.invoicing_idle() && app.editable());
+
+    // Other work waits for this pass. A second click cannot queue a request.
+    assert_eq!(app.update(Message::SendInvoice(9)).units(), 0);
+    assert_eq!(app.update(Message::CheckInvoices).units(), 0);
+    assert_eq!(app.invoicing, Invoicing::RunningThenAgain);
+    let rejected = FiscalStatus::Rejected {
+        reason: "test".into(),
+    };
+    let backlog = FiscalBacklog {
+        rejected: 1,
+        ..FiscalBacklog::default()
+    };
+    let pass = InvoicePass {
+        outcome: Err(StorageError::Unavailable("disk".into())),
+        read: Ok((
+            vec![(9, rejected.clone()), (7, rejected.clone())],
+            backlog.clone(),
+        )),
+    };
+    assert_eq!(app.update(Message::InvoicesChecked(pass)).units(), 1);
+    // Saved results are shown even though the pass failed part-way.
+    let statuses: Vec<_> = app
+        .history
+        .orders
+        .iter()
+        .map(|o| o.status.clone())
+        .collect();
+    assert_eq!(statuses, [rejected, FiscalStatus::Pending { reason: None }]);
+    assert_eq!(app.backlog, backlog);
+    assert!(app.invoice_error.contains("Invoicing stopped"));
+    assert_eq!(app.invoicing, Invoicing::Running);
+    assert_eq!(app.error, "");
 }

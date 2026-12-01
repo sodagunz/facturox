@@ -10,7 +10,7 @@ The authoritative `inventory_events` table is one contiguous Inventory event seq
 
 Product creation and its optional opening ProductQuantity adjustment form one atomic event batch. `OrderCommitted` records its line snapshots and payment method, and directly deducts those quantities; there is no separate deduction event. Products and quantities have no table: they come only from events. Company details and appearance are stored separately from Inventory events.
 
-`orders` is a rebuildable index (`sequence`, `id`) of `OrderCommitted` events, not a second copy of them. It serves history pages of 50 orders in commit order, newest first, and duplicate order ID checks. Opening the app checks it against the log. If only the index is wrong, the app rebuilds it in one transaction after the whole log passes its checks, and tells the operator. `Backend::rebuild_projections` does the same explicitly. A running backend that reloads after another writer fails instead of repairing. Every expected write must affect exactly one row, or the transaction rolls back.
+`orders` is a rebuildable index (`sequence`, `id`) of `OrderCommitted` events, not a second copy of them. It serves history pages of 50 orders in commit order, newest first, and duplicate order ID checks. Opening the app checks it against the log. If only the index or `fiscal_status` is wrong, the app rebuilds both in one transaction after the whole log passes its checks, and tells the operator. `Backend::rebuild_projections` does the same explicitly. A running backend that reloads after another writer fails instead of repairing. Every expected write must affect exactly one row, or the transaction rolls back.
 
 Exact retries decode the recorded command strictly and compare its value, not its JSON text. The receipt is read back from the recorded event range (`first_sequence` to `last_sequence`) rather than stored. `ExecuteError` states what is known:
 
@@ -41,15 +41,35 @@ FROM orders o JOIN inventory_events e USING (sequence);
 
 SQL JSON functions accept the JSONB payload directly; `json(payload)` is useful when you want readable text.
 
+## Fiscal log
+
+`fiscal_events` is a separate append-only log with its own `sequence`, strict JSONB payloads and triggers. Each event holds an order ID and one fact. The first is always `IntentRecorded`: an obligation, not an invoice. It is written in the order's transaction for every payment method, so neither can be saved without the other.
+
+| Fact | Order's new status | What happens next |
+|---|---|---|
+| `IntentRecorded` | Pending | Card and MP: sent automatically. Cash: waits for an operator |
+| `DispatchStarted` | Dispatching | Committed before the call. If interrupted, look it up |
+| `NotSent` | Pending, with a reason | Never sent, or conclusively never issued. Same as Pending |
+| `Uncertain` | Uncertain | Look it up; never resend directly |
+| `NeedsAttention` | Needs attention | Lookup details did not match. Only a matching lookup can resolve it |
+| `Rejected` | Rejected | Waits for an operator |
+| `Authorized` | Authorized | Final |
+
+The attempt number is the `sequence` of its `DispatchStarted` event. It is not a voucher number. No transaction stays open during a call to the service, so checkout remains available. If the request cannot be saved, nothing is sent. If its result cannot be saved, the attempt stays open and is looked up next time. A failed lookup changes nothing. One invoicing pass runs at a time in each process, but **other processes are not locked out**; ticket 13 must fix this before real requests.
+
+Opening and rebuilding check every step, each request's total, and that each `OrderCommitted` has exactly one intent, in the same order and with the same time. **Anything missing, extra or invalid is corruption, and the app will not open.** Rebuilds never create fiscal events. `fiscal_status` can be rebuilt: it points to each order's latest event and stores its stage for counts and work queues.
+
+The fake ARCA is compiled only in debug builds. It saves approvals as files in `facturox-dev/fake-arca`, outside the database, so they survive restarts like a remote service's records. Release builds refuse a database that contains fake approvals. **When you reset the debug database, delete that folder too.**
+
 ## Application database
 
-`Backend::open_default()` uses the platform application-data directory:
+`Backend::open_default()` uses the platform application-data directory. **Debug builds use `facturox-dev` instead of `facturox` in these paths**, so development cannot touch shop data:
 
 - Linux: `$XDG_DATA_HOME/facturox/db.sqlite`, normally `~/.local/share/facturox/db.sqlite`.
 - macOS: `~/Library/Application Support/facturox/db.sqlite`.
 - Windows: `%APPDATA%\facturox\data\db.sqlite`.
 
-The initial migration was rewritten during development, most recently for `OrderCommitted` and its required payment method. Previous schemas are intentionally incompatible; there is no automatic deletion or conversion. Before resetting any development database, stop every process that has it open and handle its `-wal` and `-shm` sidecars together. Preserve a verified backup if any data matters. **Never use this reset workflow on real transactions**; design and verify a migration or export instead.
+The initial migration was rewritten during development, most recently for `fiscal_events` and `fiscal_status`. Previous schemas are intentionally incompatible; there is no automatic deletion or conversion. Before resetting any development database, stop every process that has it open and handle its `-wal` and `-shm` sidecars together. Preserve a verified backup if any data matters. **Never use this reset workflow on real transactions**; design and verify a migration or export instead.
 
 Draft orders and pending frontend requests are memory-only. After a crash or restart, inspect order history before re-entering an operation whose result was uncertain.
 
@@ -70,6 +90,6 @@ Commit the regenerated `.sqlx/` metadata with query changes. CI checks it agains
 
 ## Recovery validation
 
-Tests cover pure decisions/replay, invalid quantities and prices, duplicate lines and order IDs, atomic opening batches, strict storage decoding at every level, order index damage and rebuilds, history paging, injected write failures and zero-row writes, commit failure, write-lock timeout, append-only guards, command/event mismatches, invalid-JSONB/event and sequence-gap rejection, incompatible schemas, exact retries after reopening, current-state validation, cache synchronization, settings and independent writers competing for the final available unit. A subprocess is killed before/after commit to verify that incomplete event writes disappear and committed batches remain retryable.
+Tests cover pure decisions/replay, invalid quantities and prices, duplicate lines and order IDs, atomic opening batches, strict storage decoding at every level, order index damage and rebuilds, history paging, injected write failures and zero-row writes, commit failure, write-lock timeout, append-only guards, command/event mismatches, invalid-JSONB/event and sequence-gap rejection, incompatible schemas, exact retries after reopening, current-state validation, cache synchronization, settings and independent writers competing for the final available unit. They also cover missing, extra and mismatched fiscal intents, invalid fiscal steps, every fake ARCA result, simultaneous invoicing passes, and failures while saving a request or its result. A process is also killed after saving a request, and again after approval but before saving the result; both end with one document. A subprocess is killed after all of a real checkout's writes but before COMMIT, and again after COMMIT. Retrying after either leaves one sale, one stock deduction and one intent.
 
 Tests do not simulate disk hardware failure, power loss on every filesystem, disk-full conditions or verified off-machine restore. These remain production rehearsal gates. Back up through SQLite's backup facility or a quiesced consistent copy including required WAL state; do not copy only a live database file. Protect backups and rehearse restores before production.

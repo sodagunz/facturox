@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT order_sequence, latest_sequence, stage FROM fiscal_status ORDER BY order_sequence",
+  "describe": {
+    "columns": [
+      {
+        "name": "order_sequence",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "fiscal_status",
+            "name": "order_sequence"
+          }
+        }
+      },
+      {
+        "name": "latest_sequence",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "fiscal_status",
+            "name": "latest_sequence"
+          }
+        }
+      },
+      {
+        "name": "stage",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "fiscal_status",
+            "name": "stage"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "7feeb9564ea192ca9d08b129eff0ca89b11ec1f50a5b7aac73bf77ad53dddcfa"
+}

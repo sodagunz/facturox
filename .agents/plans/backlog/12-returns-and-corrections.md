@@ -1,6 +1,6 @@
 # 12 — Record returns without rewriting history
 
-Status: proposed. Depends on [11](11-durable-recovery-and-fiscal-intent.md). Real credit-note issuance depends on 13's verified ARCA contract.
+Status: proposed. Depends on [11](../done/11-durable-recovery-and-fiscal-intent.md). Real credit-note issuance depends on 13's verified ARCA contract.
 
 ## Scope and sequence
 

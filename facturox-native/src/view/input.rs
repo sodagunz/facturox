@@ -5,6 +5,19 @@ use iced::{
     widget::{column, text, text_input},
 };
 
+/// What Enter does in a field: the same as its card's button. Search fields do
+/// nothing, because barcode scanners often send Enter after a scan.
+const fn submit_message(field: Field) -> Option<Message> {
+    match field {
+        Field::CatalogSearch | Field::InventorySearch => None,
+        Field::Name | Field::Barcode | Field::Price | Field::Opening => Some(Message::Create),
+        Field::Delta | Field::Reason => Some(Message::Adjust),
+        Field::Business | Field::Tax | Field::Address | Field::Contact => {
+            Some(Message::SaveCompany)
+        }
+    }
+}
+
 pub fn input<'a>(
     label: &'a str,
     value: &'a str,
@@ -18,7 +31,9 @@ pub fn input<'a>(
     column![
         text(label).size(13),
         if enabled {
-            input.on_input(move |value| Message::Edit(field, value))
+            input
+                .on_input(move |value| Message::Edit(field, value))
+                .on_submit_maybe(submit_message(field))
         } else {
             input
         }
@@ -55,6 +70,22 @@ fn style(theme: &Theme, status: text_input::Status) -> text_input::Style {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_submits_the_fields_own_card_but_never_a_search() {
+        for field in [Field::Name, Field::Barcode, Field::Price, Field::Opening] {
+            assert!(matches!(submit_message(field), Some(Message::Create)));
+        }
+        for field in [Field::Delta, Field::Reason] {
+            assert!(matches!(submit_message(field), Some(Message::Adjust)));
+        }
+        for field in [Field::Business, Field::Tax, Field::Address, Field::Contact] {
+            assert!(matches!(submit_message(field), Some(Message::SaveCompany)));
+        }
+        for field in [Field::CatalogSearch, Field::InventorySearch] {
+            assert!(submit_message(field).is_none());
+        }
+    }
 
     #[test]
     fn inputs_use_neutral_focus_and_disabled_colors() {

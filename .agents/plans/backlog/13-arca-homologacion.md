@@ -13,6 +13,15 @@ Review and record official document versions, URLs and access dates. The brief's
 - Use the [electronic duplicates review](../../../docs/electronic-duplicates.md), and recheck its sources. Its open questions affect what must be saved before sending. Verify how to invoice free items, which checkout allows.
 - Compare existing Rust ARCA crates with a small adapter using maintained HTTPS/XML/CMS dependencies. Evaluate supported methods, current SOAP contract, secret handling, timeout/lookup control, licensing, maintenance, platform builds and testability. Adopt a crate only if it preserves 11's orchestration. Never build custom crypto or accept invalid TLS certificates. Record a short dependency decision; do not build a general SOAP framework.
 
+- **Before any real request:** stop two app processes from invoicing from one database. The current lock covers only one process, so a second could look up a request that the first is still sending, find nothing and send it again.
+- `LookupOutcome::NotFound` allows another request. Return it only if ARCA's contract makes the result conclusive, including for requests that are still in progress or arrive late. Otherwise return `Unavailable`. An attempt number is not a voucher number; add voucher numbering and one-at-a-time issuing for each series here.
+
+### Moved from ticket 11
+
+Build these once the "before ticket 11" questions in [electronic duplicates](../../../docs/electronic-duplicates.md#pending) are answered, and **before any real or homologación invoice request**:
+- Optional buyer details at checkout, with "Consumidor final" when blank. Save them with the sale. They are personal data: keep them out of logs and fixtures.
+- Immutable snapshots of the seller, buyer, unit of measure, tax values, currency and voucher identity, saved before dispatch. The current request holds only the order ID, attempt and total. Do not hard-code the buyer-identification threshold.
+
 ## Checkpoint B — WSAA and read-only service calls
 
 Keep signing/authentication/TLS/XML in an adapter, not Inventory or Iced. Secrets live in host-protected storage outside the repo; distinguish test/production configuration and prevent accidental environment crossover. Handle clock skew, ticket expiry, renewal concurrency and certificate-expiry warnings. Bound network duration and XML parsing/resource use. Redact tickets, keys and identifying payloads from logs.

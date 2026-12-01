@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT order_sequence FROM fiscal_status WHERE stage='queued' ORDER BY order_sequence",
+  "describe": {
+    "columns": [
+      {
+        "name": "order_sequence",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "fiscal_status",
+            "name": "order_sequence"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a07a136dc22a920ab769e4aedd55c24a988ea45adae2f4b5422b441516a59cb0"
+}

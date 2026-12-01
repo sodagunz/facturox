@@ -2,21 +2,12 @@
 
 Status: deferred. The project is pre-alpha, so none of this blocks current work. Finish it before the shop pilot or any real data. [Ticket 14](14-production-readiness.md) covers the wider production gates.
 
-## Separate development and release databases
-
-Debug and release builds both open `facturox/db.sqlite` in the platform data directory (`Backend::open_default`). A development build run on the shop computer would open real sales data, and a development reset could delete it.
-
-- Give debug builds their own folder, such as `facturox-dev`. Release builds keep `facturox`.
-- Test that the two builds resolve to different paths.
-- Update the paths in `docs/database.md` and the reset instructions.
-
 ## Do not replace a missing database with an empty one
 
 `database::open` always creates a missing file. After a bad restore or a mistyped path, the shop could start a second sales history without noticing.
 
 - Only explicit first-time setup may create a database. Normal startup and maintenance must fail if the file is missing and point to recovery steps.
 - Consider a stored shop/database ID to help detect the wrong file.
-- Do this together with the separate paths: both change how the app finds and opens its database.
 
 ## Stop editing applied migrations
 
