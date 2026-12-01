@@ -3,7 +3,6 @@
 # currently available through the versions it uses. Revisit when updating Iced.
 ignore = [
     { id = "RUSTSEC-2024-0436", reason = "paste is a transitive Iced dependency with no available upgrade" },
-    { id = "RUSTSEC-2026-0441", reason = "pin-utils is a transitive Iced dependency with no available upgrade" },
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is a transitive Iced dependency with no available upgrade" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names is a transitive Iced dependency with no available upgrade" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant is a transitive Iced dependency with no available upgrade" },
