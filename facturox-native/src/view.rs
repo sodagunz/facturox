@@ -12,7 +12,7 @@ use self::{
     alert::alert,
     button::{Variant, action, control, selected},
     card::{card, inset},
-    format::{money, order_summary, payment_label},
+    format::{checkout_text, invoice_status, local_time, money, order_summary, payment_label},
     input::input,
     page::page,
     product_matches::product_matches,
@@ -22,12 +22,13 @@ use crate::{
     PAYMENT_METHODS,
     messages::Message,
     payment_key, product_search,
-    state::{App, Field, Screen},
+    state::{App, Field, INVOICING_AVAILABLE, Screen},
     update::total,
 };
+use facturox_core::{backend::RecordedOrder, domain::PaymentMethod};
 use iced::{
     Element, Length,
-    widget::{column, row, scrollable, text},
+    widget::{Column, column, row, scrollable, text},
 };
 
 impl App {
@@ -82,7 +83,7 @@ impl App {
             Screen::Catalog => self.catalog(),
             Screen::Inventory => self.manage(),
             Screen::Settings => card(column![heading("Company details"), muted("Operator-entered details; not fiscal registration verification."), input("Business name", &self.company.business_name, Field::Business, enabled), input("Tax identifier", &self.company.tax_identifier, Field::Tax, enabled), input("Address", &self.company.address, Field::Address, enabled), input("Contact", &self.company.contact, Field::Contact, enabled), action("Save company details", Message::SaveCompany, enabled), heading("Appearance"), action(if self.dark { "Use light theme" } else { "Use dark theme" }, Message::Toggle, enabled)].spacing(14)),
-            Screen::About => card(column![heading("About Facturox"), muted("Local catalog, inventory and order recording."), muted("Local checkout is not an authorized fiscal invoice. Fiscal authorization and printing are not implemented.")].spacing(14)),
+            Screen::About => card(column![heading("About Facturox"), muted("Catalog, inventory, sales and invoice status."), muted("Recording a sale does not authorize an invoice. Real ARCA invoicing and printing are not implemented. Debug builds use a FAKE ARCA for testing.")].spacing(14)),
         };
         body = body.push(content);
         page(scrollable(body.padding(24)))
@@ -138,9 +139,11 @@ impl App {
     fn catalog(&self) -> Element<'_, Message> {
         let enabled = self.editable();
         let products = self.product_picker();
+        let (checkout_label, checkout_note) =
+            checkout_text(self.draft.payment_method, INVOICING_AVAILABLE);
         let mut draft = column![
             heading("Current draft"),
-            muted("Review quantities before recording checkout.")
+            muted("Review quantities before recording the sale.")
         ]
         .spacing(12);
         if self.draft.lines.is_empty() {
@@ -192,7 +195,7 @@ impl App {
                         Variant::Destructive
                     ),
                     action(
-                        "Record local checkout",
+                        checkout_label,
                         Message::Checkout,
                         enabled
                             && !self.draft.lines.is_empty()
@@ -202,15 +205,15 @@ impl App {
                 .spacing(8)
                 .wrap(),
             )
-            .push(muted(
-                "Pending fiscal issuance — not an authorized invoice.",
-            ));
+            .push(muted(checkout_note));
         let panes: Element<'_, Message> = if self.width > 850.0 {
             row![card(products), card(draft)].spacing(18).into()
         } else {
             column![card(products), card(draft)].spacing(18).into()
         };
-        column![panes, self.history()].spacing(18).into()
+        column![panes, self.fiscal_backlog(), self.history()]
+            .spacing(18)
+            .into()
     }
     fn payment_picker(&self) -> Element<'_, Message> {
         let has_lines = !self.draft.lines.is_empty();
@@ -235,14 +238,126 @@ impl App {
         }
         let mut picker = column![text("Payment method").size(13), choices.wrap()].spacing(7);
         if has_lines && self.draft.payment_method.is_none() {
-            picker = picker.push(muted("Choose a payment method to record checkout."));
+            picker = picker.push(muted("Choose a payment method to record the sale."));
         }
         picker.into()
+    }
+    fn fiscal_backlog(&self) -> Element<'_, Message> {
+        let backlog = &self.backlog;
+        let mut content = column![
+            heading("Unresolved invoices"),
+            text(format!("Waiting or in progress: {}", backlog.queued)),
+            text(format!(
+                "Cash with no receipt confirmed: {}",
+                backlog.cash_unconfirmed
+            )),
+            text(format!("Rejected: {}", backlog.rejected)),
+        ]
+        .spacing(8);
+        if let Some(oldest) = backlog.oldest_at {
+            let zone = jiff::tz::TimeZone::system();
+            content = content
+                .push(text(format!("Oldest: {}", local_time(oldest, &zone))))
+                .push(muted("None of these sales has an authorized invoice from this app. Cash sales stay here because the app cannot check the register yet. Issuing an invoice after the sale may not meet legal requirements."));
+        }
+        if !INVOICING_AVAILABLE {
+            content = content.push(muted("This version cannot send invoices."));
+        }
+        if !self.invoice_error.is_empty() {
+            content = content.push(text(&self.invoice_error));
+        }
+        #[cfg(debug_assertions)]
+        let content = content.push(self.fake_arca());
+        card(content)
+    }
+    #[cfg(debug_assertions)]
+    fn fake_arca(&self) -> Element<'_, Message> {
+        use facturox_core::fake_arca::FakeMode;
+        let mut modes = row![].spacing(6);
+        for mode in FakeMode::ALL {
+            let chosen = self.fake_mode == mode;
+            let label = match mode {
+                FakeMode::Approve => "Approve",
+                FakeMode::Reject => "Reject",
+                FakeMode::Offline => "Offline",
+                FakeMode::LoseResponse => "Approve, lose response",
+                FakeMode::Timeout => "Time out, not issued",
+                FakeMode::Mismatch => "Approve, lookup mismatch",
+            };
+            modes = modes.push(control(
+                format!("{}{label}", if chosen { "✓ " } else { "" }),
+                Message::SelectFake(mode),
+                true,
+                if chosen {
+                    Variant::Primary
+                } else {
+                    Variant::Secondary
+                },
+            ));
+        }
+        alert(
+            column![
+                heading("FAKE ARCA — debug build"),
+                text("Nothing is sent to ARCA, and no result here is a real invoice. The choice applies to the next request or lookup. It returns to Approve after a restart."),
+                modes.wrap(),
+                control(
+                    "Check invoices now",
+                    Message::CheckInvoices,
+                    self.backend.is_some() && self.invoicing_idle(),
+                    Variant::Secondary
+                ),
+            ]
+            .spacing(8),
+        )
+    }
+    /// Add the manual request to an order, with a confirmation step because
+    /// invoicing a sale twice cannot be undone.
+    fn invoice_request<'a>(
+        &'a self,
+        recorded: &'a RecordedOrder,
+        details: Column<'a, Message>,
+    ) -> Column<'a, Message> {
+        let method = recorded.order.payment_method;
+        if !INVOICING_AVAILABLE || !recorded.status.can_send_manually(method) {
+            return details;
+        }
+        let enabled = self.backend.is_some() && self.invoicing_idle();
+        if self.confirming != Some(recorded.sequence) {
+            return details.push(control(
+                "Request invoice",
+                Message::AskInvoice(recorded.sequence),
+                enabled,
+                Variant::Secondary,
+            ));
+        }
+        details
+            .push(text(if method == PaymentMethod::Cash {
+                "Only continue if the register did not issue a receipt for this sale. Otherwise it would be invoiced twice."
+            } else {
+                "The last request was rejected. Fix the cause before sending it again."
+            }))
+            .push(
+                row![
+                    control("Cancel", Message::CancelInvoice, true, Variant::Secondary),
+                    control(
+                        if method == PaymentMethod::Cash {
+                            "No receipt was issued: request invoice"
+                        } else {
+                            "Send again"
+                        },
+                        Message::SendInvoice(recorded.sequence),
+                        enabled,
+                        Variant::Destructive,
+                    )
+                ]
+                .spacing(8)
+                .wrap(),
+            )
     }
     fn history(&self) -> Element<'_, Message> {
         let mut history = column![heading("Order history")].spacing(12);
         if self.history.orders.is_empty() {
-            history = history.push(muted("Recorded local orders will appear here."));
+            history = history.push(muted("Recorded sales will appear here."));
         }
         let zone = jiff::tz::TimeZone::system();
         for recorded in &self.history.orders {
@@ -256,10 +371,13 @@ impl App {
                     money(line.unit_price)
                 )));
             }
-            history = history.push(inset(details.push(muted(format!(
-                "Pending fiscal issuance — not an authorized invoice · Order {}",
-                order.id
-            )))));
+            details = details
+                .push(text(invoice_status(&recorded.status, order.payment_method)))
+                .push(muted(format!(
+                    "Not an authorized invoice · Order {}",
+                    order.id
+                )));
+            history = history.push(inset(self.invoice_request(recorded, details)));
         }
         if !self.history_error.is_empty() {
             history = history.push(text(&self.history_error));

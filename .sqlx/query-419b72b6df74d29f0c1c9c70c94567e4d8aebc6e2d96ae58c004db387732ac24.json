@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO fiscal_events(sequence,payload,occurred_at) VALUES(?,jsonb(?),?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "419b72b6df74d29f0c1c9c70c94567e4d8aebc6e2d96ae58c004db387732ac24"
+}

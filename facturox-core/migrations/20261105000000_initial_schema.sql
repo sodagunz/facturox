@@ -33,6 +33,27 @@ CREATE TABLE orders (
  sequence INTEGER PRIMARY KEY REFERENCES inventory_events(sequence),
  id TEXT NOT NULL UNIQUE
 ) STRICT;
+-- Fiscal history, separate from inventory. Each committed order has exactly one
+-- intent, written in the same transaction whatever its payment method.
+CREATE TABLE fiscal_events (
+ sequence INTEGER PRIMARY KEY CHECK(sequence > 0),
+ payload BLOB NOT NULL,
+ occurred_at INTEGER NOT NULL CHECK(occurred_at >= 0)
+) STRICT;
+CREATE TRIGGER fiscal_events_no_update BEFORE UPDATE ON fiscal_events
+BEGIN SELECT RAISE(ABORT, 'fiscal_events is append-only'); END;
+CREATE TRIGGER fiscal_events_no_delete BEFORE DELETE ON fiscal_events
+BEGIN SELECT RAISE(ABORT, 'fiscal_events is append-only'); END;
+CREATE TRIGGER fiscal_events_append BEFORE INSERT ON fiscal_events
+WHEN NEW.sequence IS NOT (SELECT COALESCE(MAX(sequence), 0) + 1 FROM fiscal_events)
+BEGIN SELECT RAISE(ABORT, 'fiscal_events must be appended in sequence'); END;
+-- Rebuildable: each order's latest fiscal event and what happens next.
+CREATE TABLE fiscal_status (
+ order_sequence INTEGER PRIMARY KEY REFERENCES inventory_events(sequence),
+ latest_sequence INTEGER NOT NULL UNIQUE REFERENCES fiscal_events(sequence),
+ stage TEXT NOT NULL CHECK(stage IN ('queued','cash_unconfirmed','rejected','authorized'))
+) STRICT;
+CREATE INDEX fiscal_status_unresolved ON fiscal_status(stage, order_sequence) WHERE stage <> 'authorized';
 CREATE TABLE app_settings (
  id INTEGER PRIMARY KEY CHECK(id=1),
  theme TEXT NOT NULL CHECK(theme IN ('light','dark')),

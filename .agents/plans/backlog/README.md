@@ -28,8 +28,8 @@ Plans 01–09 are in `done/`; 09 is an agreed design. For the older plans, that 
 | Ticket | Deliverable | Depends on |
 |---|---|---|
 | [09](../done/09-domain-and-event-model.md) | Domain/event/consistency model (agreed) | Current baseline |
-| [10](10-payment-method-checkout.md) | Cash / Card / MP selection through checkout and history | 09 |
-| [11](11-durable-recovery-and-fiscal-intent.md) | Local restart checks and visible fiscal backlog with fake adapter | 10 |
+| [10](../done/10-payment-method-checkout.md) | Cash / Card / MP selection through checkout and history (done, PR #22) | 09 |
+| [11](11-durable-recovery-and-fiscal-intent.md) | Local restart checks and visible fiscal backlog with fake adapter (intent, sending, recovery and fake adapter built; snapshots wait on the archive questions) | 10 |
 | [12](12-returns-and-corrections.md) | Linked returns and fiscal correction intent | 11 |
 | [13](13-arca-homologacion.md) | Official-source contract review, WSAA/WSFEv1 homologación | 11; correction cases from 12 before completing returns integration |
 | [14](14-production-readiness.md) | Archives, rendering/printing, backups and launch rehearsals | 10–13 |
@@ -45,7 +45,7 @@ The [first archive review](../../../docs/electronic-duplicates.md) is done. Answ
 - Before the first real transactions, freeze the supported persisted contract and establish tested backup/upgrade behavior. Production changes must preserve real records; the current permission to reset is not a permanent operating policy.
 - Keep local single-writer SQLite, Iced and UI-neutral services. No server, broker, cloud requirement, generic repository framework or payment-provider integration.
 - Do not extract an event-sourcing crate now. Keep transaction/replay/deduplication mechanics private. Reconsider only after two implemented workflows expose the same mechanics; any extraction must retain atomic required projections and leave network side effects outside replay and SQLite transactions.
-- Payment method never determines whether a sale requires fiscal handling. MP means Mercado Pago as a selected method. Payment confirmation, processing and refund tracking are out of scope.
+- Payment method never determines whether a sale requires fiscal handling. It may decide who issues the document: the cash register is expected to issue Cash, and this app Card and MP (ticket 11, decision 3). Cash sales stay visibly unresolved until there is proof. MP means Mercado Pago as a selected method. Payment confirmation, processing and refund tracking are out of scope.
 - Total-outage delayed invoicing remains an acknowledged compliance gap; no CAEA or invented offline authorization. Official legal/technical sources must be dated and rechecked; existing brief references are a baseline, not newly verified research.
 
 ## Validation observed

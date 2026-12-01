@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE fiscal_status SET latest_sequence=?, stage=? WHERE order_sequence=?",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "2af79766fd88341463832156f9e405139bf1c947b70829d775801d7f03c7cefd"
+}

@@ -1,0 +1,45 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT s.order_sequence, s.latest_sequence, CASE WHEN json_valid(f.payload, 8) THEN json(f.payload) END AS \"payload?: String\" FROM fiscal_status s JOIN fiscal_events f ON f.sequence = s.latest_sequence WHERE s.order_sequence BETWEEN ? AND ? ORDER BY s.order_sequence DESC",
+  "describe": {
+    "columns": [
+      {
+        "name": "order_sequence",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "fiscal_status",
+            "name": "order_sequence"
+          }
+        }
+      },
+      {
+        "name": "latest_sequence",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "fiscal_status",
+            "name": "latest_sequence"
+          }
+        }
+      },
+      {
+        "name": "payload?: String",
+        "ordinal": 2,
+        "type_info": "Null",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "611300f4255cacd2062f13e7dab4c9ae6f395c0ea86fe44992f06d51e52169bc"
+}

@@ -1,6 +1,30 @@
 # 11 — Recover checkout and expose pending fiscal work
 
-Status: proposed. Depends on [10](10-payment-method-checkout.md) and the "before ticket 11" questions in [electronic duplicates](../../../docs/electronic-duplicates.md#pending). Build and test without live ARCA.
+Status: in progress on `feat-fiscal-intent`. Depends on [10](../done/10-payment-method-checkout.md) and the "before ticket 11" questions in [electronic duplicates](../../../docs/electronic-duplicates.md#pending). Build and test without live ARCA.
+
+## Progress
+
+**Done:**
+- Checkpoint A's crash check.
+- One fiscal intent for every committed order, saved in the same transaction whatever its payment method. Missing, extra or invalid fiscal records are corruption; a rebuild never creates them.
+- A saved request before each call, lookup before any resend, and immutable approvals. Two tests kill the process: after saving the request, and after approval but before saving the result.
+- The sending rule below, a status for each order in history, and separate counts for queued, cash and rejected orders.
+- The fake ARCA, in debug builds and tests only. Debug builds use the separate `facturox-dev` database. Release builds refuse a database that contains fake approvals.
+- Checked by hand on Linux on 2026-12-01 (X11 virtual display, temporary data): automatic card request, lost response found by lookup, cash left unsent, cash confirmation, and recovery after a force-quit with an unclear result. The other fake results were tested automatically only.
+
+**Not done:** buyer details, and the seller, unit, tax, currency and voucher snapshots. These wait on the "before ticket 11" questions. A saved request currently holds only the order ID, attempt and total, **which is not enough for a real invoice**. There is no voucher numbering yet (ticket 13), and no way to record a register receipt (decision 3).
+
+Saving the request and marking it as dispatched are one event, `DispatchStarted`. A crash at any later point is therefore treated as possibly sent, and is looked up first.
+
+## Decisions (2026-12-01)
+
+1. **Fake ARCA:** available in tests and debug builds, never in release builds. Every fake result is labelled.
+2. **Buyer details:** optional at checkout, with "Consumidor final" when blank. Save them with the sale, before any request. They are personal data: keep them out of logs and fixtures, and protect backups. Nothing can be required above the limit until the current rule is confirmed.
+3. **What starts a request:** Card and MP automatically; **Cash only after an operator confirms that the register issued no receipt.** The owner expects a separate cash register to issue and report cash sales, so sending them here too would invoice them twice. The manual request is for when the register or its printer is down.
+   - Every sale still needs a fiscal document. Only who issues it differs. This is not a way to leave cash sales unreported.
+   - The app **never assumes** the register issued a receipt. Each cash sale stays in a visible count until this app has an approval for it. Do not hide, expire or bulk-clear these sales.
+   - The core enforces the rule (`sends_automatically`). Automatic work may look up a cash request already in progress, but never start one.
+   - **Still needed before real sales:** record the register's receipt for each cash sale (such as its point of sale and number) and reconcile them, so the count can reach zero for a proven reason. The register is not confirmed yet. If there is no reporting register, Cash must be sent automatically too. See [ticket 14](14-production-readiness.md).
 
 ## Outcome
 

@@ -3,16 +3,22 @@
     clippy::significant_drop_tightening,
     reason = "The transaction borrows the locked connection until commit or rollback; keep the guard scoped to the operation."
 )]
+mod invoicing;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 use crate::{
     domain::{Command, Event, EventEnvelope, Inventory, Order},
     error::{ExecuteError, Rejection, SettingsError, StorageError},
+    fiscal::FiscalStatus,
     stored,
 };
+pub use invoicing::FiscalBacklog;
 use sqlx::{Connection, SqliteConnection};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::sync::Mutex;
 
 /// Orders returned by one [`Backend::order_history`] call.
@@ -34,6 +40,7 @@ pub struct Receipt {
 pub struct RecordedOrder {
     pub sequence: i64,
     pub order: Order,
+    pub status: FiscalStatus,
 }
 /// Recorded orders, most recently committed first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,6 +48,19 @@ pub struct OrderPage {
     pub orders: Vec<RecordedOrder>,
     /// Pass to [`Backend::order_history`] for older orders; `None` at the end.
     pub older_before: Option<i64>,
+}
+/// Debug builds use their own database, so development cannot touch shop data.
+const fn data_folder(debug_build: bool) -> &'static str {
+    if debug_build {
+        "facturox-dev"
+    } else {
+        "facturox"
+    }
+}
+pub(crate) fn data_directory() -> Result<PathBuf, StorageError> {
+    directories::ProjectDirs::from("", "", data_folder(cfg!(debug_assertions)))
+        .map(|dirs| dirs.data_dir().to_owned())
+        .ok_or_else(|| StorageError::Unavailable("No platform data directory".into()))
 }
 /// Operator-entered details, not fiscal verification or Inventory events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -66,6 +86,9 @@ fn validate_field(
 #[derive(Clone)]
 pub struct Backend {
     state: Arc<Mutex<BackendState>>,
+    /// Held for a whole invoice pass, so clones cannot look up an attempt that
+    /// another is still sending. It does not cover other processes.
+    invoicing: Arc<Mutex<()>>,
     rebuilt_on_open: bool,
 }
 struct BackendState {
@@ -132,6 +155,8 @@ struct Log {
     inventory: Inventory,
     /// What the `orders` index must contain.
     orders: Vec<OrderIndexRow>,
+    /// What `fiscal_status` must contain.
+    fiscal: Vec<invoicing::StatusRow>,
 }
 // A head comparison is valid for the append-only event log. In-place edits are
 // unsupported; reopen or explicitly rebuild to audit the full event log.
@@ -179,7 +204,8 @@ async fn load_log(connection: &mut SqliteConnection) -> Result<Log, StorageError
     .into_iter()
     .map(EventRow::decode)
     .collect::<Result<Vec<_>, _>>()?;
-    check_commands(connection, &events).await?;
+    check_commands(&mut *connection, &events).await?;
+    let fiscal = invoicing::check_log(connection, &events, cfg!(debug_assertions)).await?;
     let mut inventory = Inventory::default();
     let mut orders = Vec::new();
     for envelope in events {
@@ -194,27 +220,31 @@ async fn load_log(connection: &mut SqliteConnection) -> Result<Log, StorageError
             });
         }
     }
-    Ok(Log { inventory, orders })
+    Ok(Log {
+        inventory,
+        orders,
+        fiscal,
+    })
 }
-async fn orders_intact(
+async fn projections_intact(
     connection: &mut SqliteConnection,
-    expected: &[OrderIndexRow],
+    expected: &Log,
 ) -> Result<bool, StorageError> {
     let actual = sqlx::query_as!(
         OrderIndexRow,
         "SELECT sequence, id FROM orders ORDER BY sequence"
     )
-    .fetch_all(connection)
+    .fetch_all(&mut *connection)
     .await?;
-    Ok(actual == expected)
+    Ok(actual == expected.orders && invoicing::status_intact(connection, &expected.fiscal).await?)
 }
 /// Reload state after another writer. Never repairs: that only happens on open
 /// or through an explicit rebuild.
 async fn replay(connection: &mut SqliteConnection) -> Result<Inventory, StorageError> {
     let log = load_log(&mut *connection).await?;
-    if !orders_intact(connection, &log.orders).await? {
+    if !projections_intact(connection, &log).await? {
         return Err(corrupt(
-            "The order index does not match recorded events; restart the app to rebuild it",
+            "The order or pending invoice list does not match recorded events; restart the app to rebuild it",
         ));
     }
     Ok(log.inventory)
@@ -231,13 +261,32 @@ async fn index_order(
         .rows_affected();
     require_one_row(changed, "order index")
 }
-/// Rebuild the order index, but only from a log that passes every check.
+/// Current time from SQLite, in Unix epoch milliseconds.
+async fn now(connection: &mut SqliteConnection) -> Result<i64, StorageError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS \"occurred_at!: i64\""
+    )
+    .fetch_one(connection)
+    .await?)
+}
+async fn begin_write(
+    connection: &mut SqliteConnection,
+) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, StorageError> {
+    Ok(connection.begin_with("BEGIN IMMEDIATE").await?)
+}
+/// Rebuild the read models, but only from a log that passes every check.
 async fn rebuild(connection: &mut SqliteConnection) -> Result<Inventory, StorageError> {
     let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
     let log = load_log(&mut tx).await?;
+    sqlx::query!("DELETE FROM fiscal_status")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query!("DELETE FROM orders").execute(&mut *tx).await?;
     for order in &log.orders {
         index_order(&mut tx, order.sequence, &order.id).await?;
+    }
+    for row in &log.fiscal {
+        invoicing::insert_status(&mut tx, row).await?;
     }
     tx.commit().await?;
     Ok(log.inventory)
@@ -298,6 +347,7 @@ async fn append(
         require_one_row(changed, "event")?;
         if let Event::OrderCommitted(order) = &event {
             index_order(&mut *connection, sequence, &order.id).await?;
+            invoicing::record_intent(&mut *connection, sequence, order, occurred_at).await?;
         }
         events.push(EventEnvelope {
             sequence,
@@ -374,11 +424,7 @@ async fn prepare(
             Rejection::DuplicateOrder,
         ))));
     }
-    let occurred_at = sqlx::query_scalar!(
-        "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS \"occurred_at!: i64\""
-    )
-    .fetch_one(&mut *connection)
-    .await?;
+    let occurred_at = now(&mut *connection).await?;
     let decided = match inventory.decide(&request.command, occurred_at) {
         Ok(events) => events,
         Err(error) => {
@@ -399,20 +445,18 @@ impl Backend {
     /// # Errors
     /// Returns an error if the directory, database or event log cannot be opened.
     pub async fn open_default() -> Result<Self, StorageError> {
-        let dirs = directories::ProjectDirs::from("", "", "facturox")
-            .ok_or_else(|| StorageError::Unavailable("No platform data directory".into()))?;
-        Self::open(dirs.data_dir().join("db.sqlite")).await
+        Self::open(data_directory()?.join("db.sqlite")).await
     }
     /// Open an explicit database, useful for isolated tests and maintenance.
-    /// Checks all recorded history. If only the order index is wrong, rebuilds
-    /// it and reports that through [`Self::rebuilt_on_open`].
+    /// Checks all recorded history. If only the read models are wrong, rebuilds
+    /// them and reports that through [`Self::rebuilt_on_open`].
     /// # Errors
     /// Returns an error for migration, event log or filesystem failures.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let mut connection = crate::database::open(path.as_ref()).await?;
         let mut tx = connection.begin().await?;
         let log = load_log(&mut tx).await?;
-        let intact = orders_intact(&mut tx, &log.orders).await?;
+        let intact = projections_intact(&mut tx, &log).await?;
         tx.commit().await?;
         let inventory = if intact {
             log.inventory
@@ -426,10 +470,11 @@ impl Backend {
                 #[cfg(test)]
                 reloads: 0,
             })),
+            invoicing: Arc::default(),
             rebuilt_on_open: !intact,
         })
     }
-    /// Whether opening found and rebuilt a damaged order index. Tell the operator.
+    /// Whether opening found and rebuilt damaged read models. Tell the operator.
     #[must_use]
     pub const fn rebuilt_on_open(&self) -> bool {
         self.rebuilt_on_open
@@ -512,24 +557,39 @@ impl Backend {
         // One extra row shows whether an older page exists.
         let limit = i64::try_from(ORDER_PAGE_SIZE + 1).map_err(corrupt)?;
         let mut state = self.state.lock().await;
+        let mut tx = state.connection.begin().await?;
         let rows = sqlx::query_as!(
             EventRow,
             "SELECT e.sequence AS \"sequence!\", CASE WHEN json_valid(e.payload, 8) THEN json(e.payload) END AS \"payload?: String\", e.occurred_at, e.operation_id FROM orders o JOIN inventory_events e ON e.sequence = o.sequence WHERE o.sequence < ? ORDER BY o.sequence DESC LIMIT ?",
             before,
             limit
         )
-        .fetch_all(&mut state.connection)
+        .fetch_all(&mut *tx)
         .await?;
         let more = rows.len() > ORDER_PAGE_SIZE;
-        let mut orders = Vec::with_capacity(rows.len().min(ORDER_PAGE_SIZE));
-        for row in rows.into_iter().take(ORDER_PAGE_SIZE) {
+        let shown = rows.len().min(ORDER_PAGE_SIZE);
+        let newest = rows.first().map_or(0, |row| row.sequence);
+        let oldest = rows
+            .get(shown.saturating_sub(1))
+            .map_or(0, |row| row.sequence);
+        let mut statuses = invoicing::statuses(&mut tx, oldest, newest)
+            .await?
+            .into_iter();
+        let mut orders = Vec::with_capacity(shown);
+        for row in rows.into_iter().take(shown) {
             let envelope = row.decode()?;
             let Event::OrderCommitted(order) = envelope.event else {
                 return Err(corrupt("The order index points to another event type"));
             };
+            let status = statuses
+                .next()
+                .filter(|(sequence, ..)| *sequence == envelope.sequence)
+                .map(|(_, _, status)| status)
+                .ok_or_else(|| corrupt("An order has no fiscal status"))?;
             orders.push(RecordedOrder {
                 sequence: envelope.sequence,
                 order,
+                status,
             });
         }
         let older_before = orders.last().filter(|_| more).map(|o| o.sequence);
@@ -538,7 +598,7 @@ impl Backend {
             older_before,
         })
     }
-    /// Atomically rebuild the order index from the authoritative event log.
+    /// Atomically rebuild the read models from the authoritative event log.
     /// # Errors
     /// Invalid history or index errors roll back the entire rebuild.
     pub async fn rebuild_projections(&self) -> Result<(), StorageError> {

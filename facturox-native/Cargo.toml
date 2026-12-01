@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+# There are no doctests. With --release, rustdoc still enables debug_assertions
+# here, but not in the core crate it links to, so the two would not match.
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 
