@@ -377,6 +377,31 @@ impl App {
                     "Not an authorized invoice · Order {}",
                     order.id
                 )));
+            if !recorded.returns.is_empty() {
+                use facturox_core::fiscal::CorrectionStep;
+                let next = match CorrectionStep::next(&recorded.status, order.payment_method) {
+                    CorrectionStep::WaitForInvoice => "Wait for the original invoice",
+                    CorrectionStep::ConfirmReceipt => "Confirm the original register receipt",
+                    CorrectionStep::ResolveInvoice => "Resolve the original invoice first",
+                    CorrectionStep::CreditNote => "Credit note required; issuance unavailable",
+                };
+                details = details.push(text("Recorded returns"));
+                for returned in &recorded.returns {
+                    details = details.push(text(format!("{} · {}", returned.id, returned.reason)));
+                    for line in &returned.lines {
+                        let name = order
+                            .lines
+                            .iter()
+                            .find(|sold| sold.product_id == line.product_id)
+                            .map_or(line.product_id.as_str(), |sold| sold.name.as_str());
+                        details = details.push(muted(format!(
+                            "{name} · {} resaleable · {} damaged",
+                            line.resaleable, line.damaged
+                        )));
+                    }
+                }
+                details = details.push(muted(format!("Fiscal correction: {next}")));
+            }
             history = history.push(inset(self.invoice_request(recorded, details)));
         }
         if !self.history_error.is_empty() {
