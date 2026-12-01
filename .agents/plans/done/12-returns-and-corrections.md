@@ -1,6 +1,8 @@
 # 12 — Record returns without rewriting history
 
-Status: proposed. Depends on [11](../done/11-durable-recovery-and-fiscal-intent.md). Real credit-note issuance depends on 13's verified ARCA contract.
+Status: done for local returns and simulated credit notes. Depends on [11](11-durable-recovery-and-fiscal-intent.md).
+
+Real credit-note issuance and original-document references belong to [13](../backlog/13-arca-homologacion.md). Accountant export and verification of the sale → return → fiscal correction links belong to [14](../backlog/14-production-readiness.md).
 
 ## Scope and sequence
 
