@@ -441,6 +441,16 @@ impl App {
                     CorrectionStep::CreditNote => "Credit note required; issuance unavailable",
                 };
                 details = details.push(text("Recorded returns"));
+                for line in &order.lines {
+                    let remaining = recorded.returnable(&line.product_id);
+                    let returned = line.quantity.saturating_sub(remaining);
+                    if returned > 0 {
+                        details = details.push(muted(format!(
+                            "{} · {returned} of {} returned",
+                            line.name, line.quantity
+                        )));
+                    }
+                }
                 for returned in &recorded.returns {
                     details = details.push(text(format!("{} · {}", returned.id, returned.reason)));
                     for line in &returned.lines {
