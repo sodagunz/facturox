@@ -10,7 +10,7 @@ Review and record official document versions, URLs and access dates. The brief's
 - Confirm homologación endpoints/WSDLs, service identifiers, certificate provisioning, signed authentication request format, ticket lifetime/clock requirements and error taxonomy.
 - Confirm Factura C fields, consumer identification rules, monetary/rounding representation, dates, voucher identities, credit-note associations and response semantics. Cash/Card/MP labels are local business data, not invented WSFE codes.
 - Specify FECompConsultar and FECompUltimoAutorizado behavior and evidence needed after an ambiguous dispatch. Last-authorized alone does not prove our exact intended invoice exists; compare consulted identity and relevant amounts/recipient/request data. Unexpected numbering or mismatched records block issuance for that series pending resolution.
-- Start archive applicability/technical-annex research from 14 now; required evidence may change what must be captured before sending.
+- Use the [electronic duplicates review](../../../docs/electronic-duplicates.md), and recheck its sources. Its open questions affect what must be saved before sending.
 - Compare existing Rust ARCA crates with a small adapter using maintained HTTPS/XML/CMS dependencies. Evaluate supported methods, current SOAP contract, secret handling, timeout/lookup control, licensing, maintenance, platform builds and testability. Adopt a crate only if it preserves 11's orchestration. Never build custom crypto or accept invalid TLS certificates. Record a short dependency decision; do not build a general SOAP framework.
 
 ## Checkpoint B — WSAA and read-only service calls

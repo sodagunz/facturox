@@ -4,6 +4,8 @@ Status: proposed launch-gate plan, not a single implementation PR. Depends on 10
 
 ## A. Regulatory and archival contract
 
+Start with the [electronic duplicates review](../../../docs/electronic-duplicates.md) and close every item under "Pending". Its write-once media, second copy more than 200 m away and 15-day deadline are **separate from backups**.
+
 Create a dated regulatory register separating verified official text, interpretation and operator/accountant confirmation. Start from [consolidated RG 4290](https://biblioteca.arca.gob.ar/search/query/norma.aspx?p=t:RAG%7Cn:4290%7Co:3%7Ca:2018%7Cf:02/08/2018), particularly art. 10 and its annex, then read the applicable full RG 3685 technical annexes and amendments. Resolve actual activity applicability, electronic duplicate formats, integrity, retention, generation timing, storage and any submission obligations. JSON/PDF/event persistence alone is not proof of compliance. Record source/date and test obligations; unresolved applicability/format questions block launch.
 
 Verify taxpayer/activity/Factura C eligibility, points of sale, certificate delegation, identification thresholds, legal dates, invoice/credit-note content, QR and provincial/accountant export requirements against current official sources and the actual registration. Keep taxpayer identifiers and addresses outside repository documentation. Reuse the brief's dated source list as a starting point, not fresh verification.

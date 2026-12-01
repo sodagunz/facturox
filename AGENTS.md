@@ -1,6 +1,6 @@
 # Agent Instructions — Argentina Grocery POS
 
-Read `project-brief.md` in full before proposing architecture, tools, or implementation. This project is currently in **architectural planning**, not authorized for broad code generation.
+Read `project-brief.md` in full before proposing architecture, tools, or implementation. The project is **pre-alpha**: the local Rust core and Iced app exist and are built one ticket at a time, following `.agents/plans/backlog/README.md`. Implement the ticket the user asks for; do not generate features beyond it. Where the brief's dated architecture text differs from this file or `docs/`, follow the newer text. Its regulatory gates still apply.
 
 ## Mission and agreed architecture
 
@@ -10,7 +10,7 @@ Build a **production-quality, maintainable single-computer grocery POS and inven
 - **Rust throughout**, pinned **nightly** toolchain; manage development tools with **devenv**.
 - **Standalone local desktop application**, **one shop computer / one writer initially**. **No mandatory backend server, hosted API, cloud database, SaaS, or deployment infrastructure.**
 - **Embedded SQLite** is the default transactional store. Business logic runs locally and must not require a remote service.
-- **UI framework undecided:** evaluate **Iced** versus a web frontend embedded through **Tauri** later; build and test backend/domain code first.
+- **Iced is the UI framework** (`facturox-native`). `facturox-core` stays UI-neutral. Products and quantities come from a private event log in SQLite; do not extract an event-sourcing framework.
 - Keep business/domain logic separate from UI, storage, fiscal network adapter and printing. Favor *small capability traits* and generics when there is an actual seam, e.g. `InvoiceService<B: InvoiceBackend>`; **do not build hypothetical LocalBackend/RemoteBackend implementations or a broad generic framework now**.
 - ARCA **WSAA / WSFEv1** for electronic **Factura C**, ordinary thermal receipt printer; no fiscal controller unless later shown necessary.
 - **No CAEA implementation**. During complete connectivity/ARCA outages, the operator plans to record pending transactions locally and invoice after recovery, accepting that this **does not meet contemporaneous fiscal issuance requirements**. Do not call this compliant contingency. Comprobantes en Línea is a fallback only while Internet/ARCA are usable.
@@ -30,9 +30,9 @@ Build a **production-quality, maintainable single-computer grocery POS and inven
 
 ## Regulatory discipline
 - Cite and date official ARCA references when stating regulatory requirements, distinguishing verified text, interpretation and pending validation.
-- Electronic duplicate/archive requirements under **RG 4290 art. 10 / RG 3685** are a major unresolved implementation/release gate; review the full technical annexes rather than assuming invoices stored as JSON suffice.
+- Electronic duplicate/archive requirements under **RG 4290 art. 10 / RG 3685** are a major unresolved implementation/release gate; review the full technical annexes rather than assuming invoices stored as JSON suffice. See `docs/electronic-duplicates.md` for dated findings and open questions. Until there is written confirmation otherwise, assume the obligation applies and save the data it needs with each sale.
 - The chosen no-CAEA policy is a **documented compliance gap during full outages**, not something to conceal or design around as if compliant. Flag it in launch decisions, runbooks, and operator documentation. Do not invent an alternative authorization mechanism.
 - The actual taxpayer registration, invoice type, registered point of sale, certificates, legal retention, and printed document format must be verified before production use. Prefer official technical documentation to relying on unsupported accountant assumptions.
 
-## Work style and first task
-Work incrementally and ask only genuinely blocking questions. Prefer one small, testable end-to-end slice and describe failure modes before broad scaffolding. First refine the domain boundaries and SQLite persistence model **without choosing the desktop UI or introducing a server**. Avoid re-proposing cloud deployment, CAEA, microservices, generic repository frameworks or cross-platform installers unless asked.
+## Work style
+Work incrementally and ask only genuinely blocking questions. Prefer one small, testable end-to-end slice and describe failure modes before broad scaffolding. Start from the next ticket in the backlog README and resolve its open decisions first. **Do not introduce a server.** Avoid re-proposing cloud deployment, CAEA, microservices, generic repository frameworks or cross-platform installers unless asked.

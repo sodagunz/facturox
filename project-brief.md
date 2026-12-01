@@ -1,7 +1,8 @@
 # Argentina Grocery POS — Codex Project Handoff
 
 **Research baseline:** 2026-11-04 (Argentina regulatory requirements must be rechecked before production rollout and after relevant changes).  
-**Project stage:** architecture / pre-implementation; no implementation or taxpayer authorization has yet been confirmed.
+**Project stage:** pre-alpha (updated 2026-12-01). The local Rust core and Iced app exist. No taxpayer authorization has been confirmed, and no real sales are allowed.  
+**Reading this brief:** it records the original 2026-11-04 plan. Since then, Iced was chosen as the UI and the core uses a private event log in SQLite. Where the architecture text differs, follow `AGENTS.md` and `docs/`. **The regulatory requirements and launch gates still apply.**  
 **Architecture decision date:** 2026-11-04 (local standalone application; no server/deployment).  
 **Primary language:** English; preserve Spanish names of Argentine legal/fiscal concepts and original regulation numbers.
 
@@ -45,6 +46,7 @@ Sources:
 - The annex includes grocery-related retail categories, so **the shop is likely affected**, subject to its actual activity/classification and operations.
 - **Do not assume that simply storing POS JSON or PDF copies meets RG 3685.** Research required file structure, generation, storage, retention, backups, and any submission or informational obligations; verify the official technical annexes and obtain targeted clarification on any unresolved legal applicability before launch.
 - This is a **must-resolve legal and technical gate**, not a later nice-to-have.
+- **Update 2026-12-01:** [dated findings](docs/electronic-duplicates.md). The annex lists *almacenes* and *fiambrerías*. Whether Monotributo is covered is unresolved; assume it is until there is written confirmation otherwise.
 
 Source: consolidated RG 4290 above, especially arts. 10–11 and annex; inspect RG 3685 and its amendments directly.
 
@@ -116,7 +118,7 @@ Do not collapse order, payment, stock mutation, invoice authorization and physic
 One shop computer (single writer initially)
 ┌────────────────────────────────────────────────────┐
 │ Standalone Rust desktop app                         │
-│  ├─ UI (Iced or Tauri: undecided)                   │
+│  ├─ UI (Iced)                                       │
 │  ├─ domain + application services (UI-neutral)      │
 │  ├─ embedded SQLite + transaction/fiscal journal    │
 │  ├─ ARCA WSAA/WSFEv1 adapter → Internet → ARCA      │
@@ -130,7 +132,7 @@ One shop computer (single writer initially)
 
 - **Rust** is fixed, with a pinned **nightly** toolchain. **devenv** supplies the development environment and tools. CI enforces formatting, strict Clippy (including pedantic with reviewed exceptions), tests and appropriate security checks.
 - **SQLite** is the initial single-machine transactional database; choose durable settings and safe backup/restore procedures. No multiple concurrent checkout hosts or network-filesystem DB sharing in the initial release.
-- **UI later**: Iced (native Rust GUI) versus Tauri (Rust core with embedded web UI). Keep workflows behind UI-independent application services and do not commit to either yet. A small CLI/test harness may exercise backend functionality during early development.
+- **UI**: Iced (native Rust GUI), chosen after this brief was written. Keep workflows behind UI-independent application services.
 - **Modularity later**: favor narrow capability traits and generic service dependencies only when warranted, e.g. `InvoiceService<B: InvoiceBackend>`; avoid a catch-all `Backend` trait and do not implement hypothetical local/remote alternatives up front. Local persistence and ARCA network integration are different concerns; the latter is inherently remote even in a local app.
 - **Remote backup and telemetry**: optional future service, never required for checkout. **Off-machine backups themselves are required before production**, whether a managed service or simpler encrypted destination. Restoration must be tested.
 - **Scalability boundary**: a second till, synchronized devices or multiple shops would require a new architectural decision; don't prematurely solve distributed consistency.
@@ -205,7 +207,7 @@ Rehearse process crash, printer unplugging, duplicate clicks, interrupted ARCA r
 
 - Pinned Rust nightly and devenv; strict lint/test setup; GHA build-only matrix for Linux x86-64, Apple Silicon macOS and Windows x86-64.
 - UI-neutral domain/application services, local SQLite persistence, inventory and sale/fiscal state model.
-- A CLI or test harness can drive core use cases without choosing Iced or Tauri.
+- A CLI or test harness can drive core use cases without the UI.
 
 ### Phase 2: fiscal integration, nonproduction
 
@@ -215,7 +217,7 @@ Rehearse process crash, printer unplugging, duplicate clicks, interrupted ARCA r
 
 ### Phase 3: operational desktop POS and go-live
 
-- Choose Iced or Tauri based on UI and printing/device requirements; barcode/catalog/pricing/checkout/returns/thermal printer.
+- Iced UI (chosen): barcode/catalog/pricing/checkout/returns/thermal printer.
 - Off-machine encrypted backups with tested restore, exports, operator runbooks, Comprobantes en Línea fallback.
 - Test outage recovery with the **known non-compliant delayed-invoicing scenario documented**; do not silently call it a compliant contingency.
 - Validate production authorization and regulated document output before using for real billing.
@@ -246,11 +248,11 @@ Rehearse process crash, printer unplugging, duplicate clicks, interrupted ARCA r
 - Multi-tenant SaaS, multi-branch accounting, full ERP or payroll.
 - Automated ARBA tax returns or general legal compliance advice.
 - An unverified always-offline fiscal mode.
-- Cloud hosting, HTTP server, microservices, event sourcing, message brokers or a specific frontend framework.
+- Cloud hosting, HTTP server, microservices or message brokers. (The original list also excluded event sourcing and a specific frontend framework. The private event log and Iced replaced those two exclusions; a general event-sourcing framework is still out of scope.)
 - CAEA issuance/reporting and offline fiscal authorization; total connectivity outages remain a known compliance gap.
 - Shipping native installers, code signing or app-store distribution before UI selection.
 
-## 12. First prompt for Codex
+## 12. First prompt for Codex (historical; do not follow)
 
 > Read `project-brief.md` and `AGENTS.md` in full. We are discussing architecture; **do not generate the entire application or choose the UI**. Respect the settled decisions: standalone local Rust desktop app, one computer, SQLite, pinned nightly + devenv, GitHub Actions **build-only** for Linux x86-64 / macOS ARM64 / Windows x86-64, no server or deployment, no CAEA. Propose only a **minimal domain and persistence boundary** for catalog/stock/sales/Factura C, keeping services modular through capability traits when useful without prebuilding remote backends. Highlight transaction invariants, ARCA unknown-outcome recovery, RG 3685 implementation verification, backup/restore, and the acknowledged outage compliance gap. Ask before committing to a new architectural direction.
 

@@ -1,6 +1,6 @@
 # 09 — Model checkout, payment, inventory and fiscal facts
 
-Status: design drafted for review. Whole-unit quantities and positive order totals are confirmed. See the [event model](../../../docs/checkout-event-model.md) for diagrams, Rust sketches and transaction scenarios. First ticket in the [delivery sequence](README.md).
+Status: decisions recorded 2026-12-01, with **one left for the owner: zero-priced lines** (below). Whole-unit quantities and positive order totals are confirmed. See the [event model](../../../docs/checkout-event-model.md) for diagrams, Rust sketches and transaction scenarios. First ticket in the [delivery sequence](README.md).
 
 ## Outcome
 
@@ -17,7 +17,17 @@ Agree on business vocabulary, event facts and transaction ownership before expan
 - Preserve one inventory consistency boundary for catalog/quantity checks and order commitment initially. Keep fiscal attempts/documents separate from the ever-growing Inventory value; link by stable order/intent IDs and coordinate initial facts in one SQLite transaction. Do not add all SOAP/print history to every cloned Inventory snapshot.
 - Returns link to original order lines and create explicit compensations. Returning goods and authorizing a credit note are separate facts; refunds are outside the app. Neither a stock adjustment nor deleting an order is a return.
 
-Confirmed: whole units only; reject orders whose checked total is zero. Zero-priced lines can appear in a positive-total order. Cash, Card and MP are the requested methods. No operator payment confirmation is required. Weighted goods are out of scope for now.
+Confirmed: whole units only; reject orders whose checked total is zero. Zero-priced lines in a positive-total order were confirmed earlier, but are open again (below). Cash, Card and MP are the requested methods. No operator payment confirmation is required. Weighted goods are out of scope for now.
+
+## Decisions (2026-12-01)
+
+1. **Names:** use `CommitOrder` and `OrderCommitted`, matching the glossary's "committed order". Ticket 10 renames `CreateOrder`/`OrderCreated` in code and stored JSON, along with its other format change.
+2. **Fiscal records:** keep them in their own append-only log, not in `inventory_events`. Save the first fiscal intent in the same transaction as the sale. Startup currently requires commands to cover every inventory event, so the fiscal log needs its own checks, including exactly one intent per committed order.
+3. **Returns:** `Inventory` does not hold past orders. Inside the write transaction, read the original order and its earlier returns, then pass them to a pure decision function. Replay must enforce the same limits from recorded facts. Do not put all past orders back into `Inventory`.
+4. **Restart recovery:** no pre-commit journal. The cashier checks order history, so ticket 10 must make it readable.
+5. **Archive data:** save what the [electronic duplicate](../../../docs/electronic-duplicates.md) needs when the sale and fiscal request are recorded. Never rebuild it from current settings or products.
+
+**Open, owner decision:** should checkout reject zero-priced lines? Annex V does not accept a unit price of zero for a normal sold item. Recommendation: reject them for now. Until this is decided, current code still allows them; **do not start ticket 10's price validation**. See [the conflict](../../../docs/electronic-duplicates.md#zero-priced-lines-conflict-with-annex-v).
 
 ## Work
 

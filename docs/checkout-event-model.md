@@ -36,7 +36,7 @@ struct OrderCommitted {
 }
 ```
 
-Require unique nonempty lines, positive quantities, checked integer-centavo arithmetic and total `> 0`. A zero-priced line can coexist with positive-priced lines; an entirely free basket cannot enter checkout. Do not invent a fiscal classification for samples. Validate captured name and price against the current catalog on submission; stale quotes require review, not silent repricing. Replay uses captured values, not current prices. Quantity cannot go negative; the entire order fails if any line is short.
+Require unique nonempty lines, positive quantities, checked integer-centavo arithmetic and total `> 0`. An entirely free basket cannot enter checkout. **Open:** zero-priced lines in a positive-total order are currently allowed, but [conflict with the archive format](electronic-duplicates.md#zero-priced-lines-conflict-with-annex-v). Ticket 09 recommends rejecting them. Do not invent a fiscal classification for samples. Validate captured name and price against the current catalog on submission; stale quotes require review, not silent repricing. Replay uses captured values, not current prices. Quantity cannot go negative; the entire order fails if any line is short.
 
 ## Commands and facts
 
@@ -50,19 +50,19 @@ Require unique nonempty lines, positive quantities, checked integer-centavo arit
 | Record return / Inventory + returns service | `ReturnRecorded`: original order/lines, quantities, disposition, reason | Cap cumulative returns; add back only resaleable items; track correction work |
 | Print / delivery workflow | Print attempt/result referring to authorized document | Retry the same document, not authorization |
 
-`OrderCommitted` itself explains the deduction; don't also emit manual quantity adjustments for it. Keep fiscal and print state out of the cached Inventory. Operation ID identifies an exact local submission; order ID identifies the sale; intent ID identifies outstanding fiscal work; attempt ID identifies a prepared request; voucher identity identifies a fiscal document in its external series. These need not all be independently generated (the original intent can be keyed by order ID). Recording time is not the legal issue date.
+`OrderCommitted` itself explains the deduction; don't also emit manual quantity adjustments for it. Keep fiscal and print state out of the cached Inventory. Fiscal facts use their own append-only log, with startup checks for exactly one intent per committed order; the first intent is saved in the same transaction as the sale. Returns read the original order and earlier returns inside the write transaction, because Inventory does not hold past orders. Replay enforces the same limits. Operation ID identifies an exact local submission; order ID identifies the sale; intent ID identifies outstanding fiscal work; attempt ID identifies a prepared request; voucher identity identifies a fiscal document in its external series. These need not all be independently generated (the original intent can be keyed by order ID). Recording time is not the legal issue date.
 
 ```text
 begin immediate
     return recorded result if operation ID and exact payload match
-    reject a reused operation ID with different contents
+    return a conflict (not a rejection) if the operation ID has different contents
     validate against authoritative Inventory; stage facts without mutating cache
-    append facts, update required projections, save result
+    append facts, update required projections, save command and event range
 commit
 publish staged state only after commit
 ```
 
-Keep drafts and in-flight requests in memory. An exact retry can use the same operation ID while the app still has it; successful receipts commit with the order. After power loss or a crash, check recent committed orders if no result was shown. Re-enter only if the order did not commit. An interruption before commit leaves no partial order, quantity deduction or intent. If SQLite cannot write, show the error and do not dispatch fiscal work without a committed intent.
+Keep drafts and in-flight requests in memory. An exact retry can use the same operation ID while the app still has it; the command and its event range commit with the order, and the receipt is read back from those events. After power loss or a crash, check recent committed orders if no result was shown. Re-enter only if the order did not commit. An interruption before commit leaves no partial order, quantity deduction or intent. If SQLite cannot write, show the error and do not dispatch fiscal work without a committed intent.
 
 ## Fiscal uncertainty and other boundary cases
 
@@ -91,6 +91,6 @@ An unavailable lookup is not proof of failure. Only the verified ARCA contract i
 | Partial damaged return | Record return against original line at original price, without restocking; record fiscal correction separately. Reconcile an uncertain original before issuing a correction. |
 | Printer unplugged | Authorization remains intact; retry delivery. Unknown printer outcome may mean a duplicate physical copy. |
 
-Rebuild projections from authoritative facts without sending or printing. Keep command results intact across rebuilds. Reject invalid historical facts and inconsistent links; do not silently skip a required projection update. In 10, land the positive-total checkout slice; in 11, add restart recovery and commit each initial fiscal intent atomically with the sale. Neither intermediate slice is a production release.
+Rebuild projections from authoritative facts without sending or printing. Keep command results intact across rebuilds. Reject invalid historical facts and inconsistent links; do not silently skip a required projection update. In 10, land the positive-total checkout slice; in 11, check restart recovery using order history and commit each initial fiscal intent atomically with the sale. Neither intermediate slice is a production release.
 
 Pre-production only: rewrite the initial migration, event/request payloads, projections and fixtures together and regenerate SQLx metadata. Fail on incompatible files; reset only explicit disposable databases per [database development](database.md). No version fields, upcasters or generic event crate. Before real records, establish tested non-destructive upgrades and restore/reconciliation.
