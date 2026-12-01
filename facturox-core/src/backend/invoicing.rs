@@ -1,8 +1,8 @@
 //! Fiscal log storage and invoice processing. The request is committed before
 //! the service is called, and no database transaction spans that call.
-use super::{Backend, EventEnvelope, EventRow, begin_write, corrupt, now, require_one_row};
+use super::{Backend, EventEnvelope, begin_write, corrupt, load_order, now, require_one_row};
 use crate::{
-    domain::{Event, Order},
+    domain::{Event, Order, Return},
     error::StorageError,
     fiscal::{
         AuthorizationSource, AuthorizeOutcome, FiscalEvent, FiscalFact, FiscalRequest,
@@ -24,6 +24,8 @@ pub struct FiscalBacklog {
     /// Cash sales without proof of a register receipt or an invoice.
     pub cash_unconfirmed: i64,
     pub rejected: i64,
+    /// Returns whose fiscal correction is unresolved. None can be issued yet.
+    pub corrections: i64,
     /// When the oldest unresolved order was recorded, in Unix epoch milliseconds.
     pub oldest_at: Option<i64>,
 }
@@ -67,12 +69,36 @@ pub(super) async fn check_log(
         Event::OrderCommitted(order) => Some((envelope, order)),
         _ => None,
     });
+    let mut returns = events.iter().filter_map(|envelope| match &envelope.event {
+        Event::ReturnRecorded(returned) => Some(returned),
+        _ => None,
+    });
     let mut found: BTreeMap<String, (i64, &Order, i64, FiscalStatus)> = BTreeMap::new();
     for (expected, row) in (1_i64..).zip(rows) {
         if row.sequence != expected || row.occurred_at < 0 {
             return Err(corrupt("Invalid fiscal event sequence or time"));
         }
-        let FiscalEvent { order_id, fact } = decode(row.payload)?;
+        let (order_id, fact) = match decode(row.payload)? {
+            FiscalEvent::Invoice { order_id, fact } => (order_id, fact),
+            FiscalEvent::CorrectionRecorded {
+                return_id,
+                order_id,
+                value,
+            } => {
+                let matches = returns.next().is_some_and(|returned| {
+                    returned.id == return_id
+                        && returned.order_id == order_id
+                        && returned.created_at == row.occurred_at
+                        && found.get(&order_id).is_some_and(|(_, order, ..)| {
+                            order.return_value(&returned.lines) == Some(value)
+                        })
+                });
+                if !matches {
+                    return Err(corrupt("A fiscal correction does not match its return"));
+                }
+                continue;
+            }
+        };
         if let FiscalFact::Authorized { authorization, .. } = &fact
             && authorization.source == AuthorizationSource::Fake
             && !allow_fake
@@ -105,6 +131,9 @@ pub(super) async fn check_log(
     }
     if orders.next().is_some() {
         return Err(corrupt("A committed order has no fiscal intent"));
+    }
+    if returns.next().is_some() {
+        return Err(corrupt("A return has no fiscal correction"));
     }
     let mut expected: Vec<_> = found
         .into_values()
@@ -177,18 +206,36 @@ pub(super) async fn record_intent(
     order: &Order,
     occurred_at: i64,
 ) -> Result<(), StorageError> {
-    let event = FiscalEvent {
+    let fact = FiscalFact::IntentRecorded;
+    let event = FiscalEvent::Invoice {
         order_id: order.id.clone(),
-        fact: FiscalFact::IntentRecorded,
+        fact: fact.clone(),
     };
     let latest_sequence = append(&mut *connection, &event, occurred_at).await?;
-    let status = event.fact.status(latest_sequence);
+    let status = fact.status(latest_sequence);
     let row = StatusRow {
         order_sequence,
         latest_sequence,
         stage: status.stage(order.payment_method).into(),
     };
     insert_status(connection, &row).await
+}
+/// Record a return's correction obligation. Must share the return's transaction.
+pub(super) async fn record_correction(
+    connection: &mut SqliteConnection,
+    order: &Order,
+    returned: &Return,
+) -> Result<(), StorageError> {
+    let value = order
+        .return_value(&returned.lines)
+        .ok_or_else(|| corrupt("A return does not match its order"))?;
+    let event = FiscalEvent::CorrectionRecorded {
+        return_id: returned.id.clone(),
+        order_id: returned.order_id.clone(),
+        value,
+    };
+    append(connection, &event, returned.created_at).await?;
+    Ok(())
 }
 /// Read `(order sequence, latest fiscal sequence, status)`, newest order first.
 pub(super) async fn statuses(
@@ -205,7 +252,10 @@ pub(super) async fn statuses(
     .await?
     .into_iter()
     .map(|row| {
-        let status = decode(row.payload)?.fact.status(row.latest_sequence);
+        let FiscalEvent::Invoice { fact, .. } = decode(row.payload)? else {
+            return Err(corrupt("An order's fiscal status points to a correction"));
+        };
+        let status = fact.status(row.latest_sequence);
         Ok((row.order_sequence, row.latest_sequence, status))
     })
     .collect()
@@ -214,16 +264,7 @@ async fn load_work(
     connection: &mut SqliteConnection,
     order_sequence: i64,
 ) -> Result<Work, StorageError> {
-    let row = sqlx::query_as!(
-        EventRow,
-        "SELECT sequence, CASE WHEN json_valid(payload, 8) THEN json(payload) END AS \"payload?: String\", occurred_at, operation_id FROM inventory_events WHERE sequence=?",
-        order_sequence
-    )
-    .fetch_one(&mut *connection)
-    .await?;
-    let Event::OrderCommitted(order) = row.decode()?.event else {
-        return Err(corrupt("Fiscal work points to another event type"));
-    };
+    let order = load_order(&mut *connection, order_sequence).await?;
     let (_, latest, status) = statuses(connection, order_sequence, order_sequence)
         .await?
         .pop()
@@ -244,7 +285,7 @@ impl Backend {
         let mut state = self.state.lock().await;
         Ok(sqlx::query_as!(
             FiscalBacklog,
-            "SELECT COALESCE(SUM(s.stage='queued'),0) AS \"queued!: i64\", COALESCE(SUM(s.stage='cash_unconfirmed'),0) AS \"cash_unconfirmed!: i64\", COALESCE(SUM(s.stage='rejected'),0) AS \"rejected!: i64\", MIN(e.occurred_at) AS \"oldest_at?: i64\" FROM fiscal_status s JOIN inventory_events e ON e.sequence = s.order_sequence WHERE s.stage <> 'authorized'"
+            "SELECT COALESCE(SUM(s.stage='queued'),0) AS \"queued!: i64\", COALESCE(SUM(s.stage='cash_unconfirmed'),0) AS \"cash_unconfirmed!: i64\", COALESCE(SUM(s.stage='rejected'),0) AS \"rejected!: i64\", (SELECT COUNT(*) FROM returns) AS \"corrections!: i64\", MIN(e.occurred_at) AS \"oldest_at?: i64\" FROM fiscal_status s JOIN inventory_events e ON e.sequence = s.order_sequence WHERE s.stage <> 'authorized'"
         )
         .fetch_one(&mut state.connection)
         .await?)
@@ -378,13 +419,13 @@ impl Backend {
         if !fact.follows(Some(&current.status)) {
             return Err(corrupt("Invalid fiscal step"));
         }
-        let event = FiscalEvent {
+        let event = FiscalEvent::Invoice {
             order_id: current.order.id.clone(),
-            fact,
+            fact: fact.clone(),
         };
         let occurred_at = now(&mut tx).await?;
         let latest = append(&mut tx, &event, occurred_at).await?;
-        let status = event.fact.status(latest);
+        let status = fact.status(latest);
         let next_stage = status.stage(current.order.payment_method);
         let changed = sqlx::query!(
             "UPDATE fiscal_status SET latest_sequence=?, stage=? WHERE order_sequence=?",

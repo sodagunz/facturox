@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO returns(sequence,id,order_sequence) VALUES(?,?,?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "9d6145ba89e1f18d8ad456b10af2930002f02d4fe7877c3aa5c81b509a4e4799"
+}

@@ -276,7 +276,7 @@ async fn statuses_survive_rebuild_and_history_shows_them() {
     // A release build refuses a database that contains fake approvals.
     let mut state = b.state.lock().await;
     let envelopes: Vec<EventEnvelope> = sqlx::query_as!(
-        EventRow,
+        super::super::EventRow,
         "SELECT sequence, CASE WHEN json_valid(payload, 8) THEN json(payload) END AS \"payload?: String\", occurred_at, operation_id FROM inventory_events ORDER BY sequence"
     )
     .fetch_all(&mut state.connection)
@@ -299,11 +299,11 @@ async fn statuses_survive_rebuild_and_history_shows_them() {
 #[tokio::test]
 async fn invalid_fiscal_steps_are_corrupt() {
     for payload in [
-        r#"{"order_id":"order","fact":"IntentRecorded"}"#,
-        r#"{"order_id":"missing","fact":{"DispatchStarted":{"total":100}}}"#,
-        r#"{"order_id":"order","fact":{"DispatchStarted":{"total":1}}}"#,
-        r#"{"order_id":"order","fact":{"Rejected":{"attempt":1,"reason":"r"}}}"#,
-        r#"{"order_id":"order","fact":{"Authorized":{"attempt":1,"code":"FAKE-1","source":"Fake"}}}"#,
+        r#"{"Invoice":{"order_id":"order","fact":"IntentRecorded"}}"#,
+        r#"{"Invoice":{"order_id":"missing","fact":{"DispatchStarted":{"total":100}}}}"#,
+        r#"{"Invoice":{"order_id":"order","fact":{"DispatchStarted":{"total":1}}}}"#,
+        r#"{"Invoice":{"order_id":"order","fact":{"Rejected":{"attempt":1,"reason":"r"}}}}"#,
+        r#"{"Invoice":{"order_id":"order","fact":{"Authorized":{"attempt":1,"code":"FAKE-1","source":"Fake"}}}}"#,
     ] {
         let dir = tempfile::tempdir().unwrap();
         let b = open_with_sale(dir.path(), PaymentMethod::Card).await;

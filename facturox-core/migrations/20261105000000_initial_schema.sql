@@ -33,6 +33,15 @@ CREATE TABLE orders (
  sequence INTEGER PRIMARY KEY REFERENCES inventory_events(sequence),
  id TEXT NOT NULL UNIQUE
 ) STRICT;
+-- Rebuildable index of ReturnRecorded events and the orders they refer to.
+CREATE TABLE returns (
+ sequence INTEGER PRIMARY KEY REFERENCES inventory_events(sequence),
+ id TEXT NOT NULL UNIQUE,
+ order_sequence INTEGER NOT NULL REFERENCES inventory_events(sequence)
+) STRICT;
+CREATE INDEX returns_by_order ON returns(order_sequence, sequence);
+-- Each return also has exactly one correction obligation in the fiscal log,
+-- written in the same transaction.
 -- Fiscal history, separate from inventory. Each committed order has exactly one
 -- intent, written in the same transaction whatever its payment method.
 CREATE TABLE fiscal_events (

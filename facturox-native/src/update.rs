@@ -169,8 +169,9 @@ impl App {
                 self.delta.clear();
                 self.reason.clear();
             }
+            Command::RecordReturn { .. } => {}
         }
-        if receipt.events.is_empty() {
+        if receipt.events.is_empty() || matches!(request.command, Command::RecordReturn { .. }) {
             return false;
         }
         let mut next = self.inventory.clone();
@@ -188,6 +189,7 @@ impl App {
                     sequence: envelope.sequence,
                     order: order.clone(),
                     status: FiscalStatus::Pending { reason: None },
+                    returns: Vec::new(),
                 });
             }
         }

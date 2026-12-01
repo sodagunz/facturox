@@ -1116,6 +1116,7 @@ async fn every_payment_method_records_exactly_one_intent() {
             queued,
             cash_unconfirmed,
             rejected: 0,
+            corrections: 0,
             oldest_at: Some(*first_at.get_or_insert(recorded_at)),
         };
         assert_eq!(b.fiscal_backlog().await.unwrap(), expected);
@@ -1135,7 +1136,7 @@ async fn intents_must_match_orders_on_open() {
     for damage in [
         "DELETE FROM fiscal_status; DELETE FROM fiscal_events",
         "INSERT INTO fiscal_events SELECT 2,payload,occurred_at FROM fiscal_events",
-        r#"UPDATE fiscal_events SET payload=jsonb('{"order_id":"other","fact":"IntentRecorded"}')"#,
+        r#"UPDATE fiscal_events SET payload=jsonb('{"Invoice":{"order_id":"other","fact":"IntentRecorded"}}')"#,
         "UPDATE fiscal_events SET payload=jsonb('{}')",
         "UPDATE fiscal_events SET payload=x'00ff'",
         "UPDATE fiscal_events SET occurred_at=0",
@@ -1159,6 +1160,106 @@ async fn intents_must_match_orders_on_open() {
             "{damage}"
         );
     }
+}
+
+#[tokio::test]
+async fn return_retry_and_rebuild_preserve_disposition_and_balance() {
+    use crate::domain::ReturnLine;
+
+    let dir = tempfile::tempdir().expect("temporary database directory");
+    let path = dir.path().join("returns.sqlite");
+    let backend = Backend::open(&path).await.expect("open temporary database");
+    backend
+        .execute(request("create", create()))
+        .await
+        .expect("create product with stock");
+    let Command::CommitOrder {
+        id,
+        mut lines,
+        payment_method,
+    } = order()
+    else {
+        panic!("expected a sale fixture");
+    };
+    for line in &mut lines {
+        line.quantity = 3;
+    }
+    backend
+        .execute(request(
+            "sale",
+            Command::CommitOrder {
+                id,
+                lines,
+                payment_method,
+            },
+        ))
+        .await
+        .expect("commit sale");
+    let command = Command::RecordReturn {
+        id: "return-1".into(),
+        order_id: "order".into(),
+        lines: vec![ReturnLine {
+            product_id: "p".into(),
+            resaleable: 1,
+            damaged: 1,
+        }],
+        reason: "Operator inspected the returned items".into(),
+    };
+    let receipt = backend
+        .execute(request("return-op", command.clone()))
+        .await
+        .expect("record mixed return");
+    assert_eq!(
+        backend
+            .execute(request("return-op", command))
+            .await
+            .expect("retry the same operation"),
+        receipt
+    );
+    assert_eq!(
+        backend
+            .snapshot()
+            .await
+            .expect("read stock after retry")
+            .quantity("p"),
+        Some(1)
+    );
+    let before = backend
+        .order_history(None)
+        .await
+        .expect("read order history before rebuild");
+    let recorded = before.orders.first().expect("the committed sale is listed");
+    let returned = recorded
+        .returns
+        .first()
+        .expect("the return is linked to the sale");
+    assert_eq!(recorded.returns.len(), 1);
+    assert_eq!(recorded.returnable("p"), 1);
+    assert_eq!(recorded.order.return_value(&returned.lines), Some(200));
+
+    backend
+        .rebuild_projections()
+        .await
+        .expect("rebuild projections");
+    drop(backend);
+    let reopened = Backend::open(&path)
+        .await
+        .expect("reopen database after rebuild");
+    assert_eq!(
+        reopened
+            .order_history(None)
+            .await
+            .expect("read rebuilt history"),
+        before
+    );
+    assert_eq!(
+        reopened
+            .snapshot()
+            .await
+            .expect("read replayed stock")
+            .quantity("p"),
+        Some(1)
+    );
 }
 
 #[test]

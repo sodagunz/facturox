@@ -34,6 +34,10 @@ pub enum CommandError {
     StalePrice,
     InsufficientQuantity,
     NonPositiveTotal,
+    InvalidReturnId,
+    InvalidReturnLines,
+    NotInOrder,
+    ExceedsReturnable,
     AmountOverflow,
 }
 impl fmt::Display for CommandError {
@@ -62,6 +66,12 @@ impl fmt::Display for CommandError {
             Self::StalePrice => "Captured quote does not match catalog",
             Self::InsufficientQuantity => "Insufficient quantity or nonpositive line",
             Self::NonPositiveTotal => "Order total must be greater than zero",
+            Self::InvalidReturnId => "Invalid return id",
+            Self::InvalidReturnLines => {
+                "A return needs at least one product, each listed once with a positive quantity"
+            }
+            Self::NotInOrder => "A returned product is not in the original order",
+            Self::ExceedsReturnable => "More units than the order has left to return",
             Self::AmountOverflow => "Order amount overflow",
         })
     }
@@ -84,6 +94,7 @@ pub enum EventError {
     InvalidQuantity,
     InvalidOrder,
     InvalidOrderLine,
+    InvalidReturn,
     AmountOverflow,
 }
 impl fmt::Display for EventError {
@@ -96,6 +107,7 @@ impl fmt::Display for EventError {
             Self::InvalidQuantity => "Invalid quantity fact",
             Self::InvalidOrder => "Invalid order identity or timestamp",
             Self::InvalidOrderLine => "Invalid order line fact",
+            Self::InvalidReturn => "Invalid return fact",
             Self::AmountOverflow => "Order amount overflow",
         })
     }
@@ -138,8 +150,116 @@ pub struct Order {
     /// Backend-recorded Unix epoch milliseconds; replay never reads a clock.
     pub created_at: i64,
 }
+/// Returned units of one product. Only resaleable units go back into stock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReturnLine {
+    pub product_id: String,
+    pub resaleable: i64,
+    pub damaged: i64,
+}
+impl ReturnLine {
+    /// Total returned units, or `None` unless they are valid and positive.
+    #[must_use]
+    pub fn quantity(&self) -> Option<i64> {
+        if self.resaleable < 0 || self.damaged < 0 {
+            return None;
+        }
+        self.resaleable
+            .checked_add(self.damaged)
+            .filter(|quantity| *quantity > 0)
+    }
+}
+/// Goods returned from an order. It never changes the order, and it is neither
+/// a refund nor a credit note. Prices always come from the original order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Return {
+    pub id: String,
+    pub order_id: String,
+    pub lines: Vec<ReturnLine>,
+    pub reason: String,
+    /// Backend-recorded Unix epoch milliseconds; replay never reads a clock.
+    pub created_at: i64,
+}
+fn are_valid_return_lines(lines: &[ReturnLine]) -> bool {
+    let mut seen = BTreeSet::new();
+    !lines.is_empty()
+        && lines
+            .iter()
+            .all(|line| line.quantity().is_some() && seen.insert(&line.product_id))
+}
+/// How much of one order can still be returned. Commands and replay share it,
+/// so both enforce the same limits.
+#[derive(Debug, Clone)]
+pub struct ReturnBalance<'a> {
+    order: &'a Order,
+    returned: BTreeMap<String, i64>,
+}
+impl<'a> ReturnBalance<'a> {
+    #[must_use]
+    pub const fn new(order: &'a Order) -> Self {
+        Self {
+            order,
+            returned: BTreeMap::new(),
+        }
+    }
+    /// Units left to return, or `None` if the product is not in the order.
+    #[must_use]
+    pub fn remaining(&self, product_id: &str) -> Option<i64> {
+        let line = self
+            .order
+            .lines
+            .iter()
+            .find(|line| line.product_id == product_id)?;
+        let returned = self.returned.get(product_id).copied().unwrap_or(0);
+        line.quantity.checked_sub(returned)
+    }
+    /// Check a return against the order and its earlier returns.
+    /// # Errors
+    /// Rejects invalid lines, products not in the order and excess quantities.
+    pub fn check(&self, lines: &[ReturnLine]) -> Result<(), CommandError> {
+        require(
+            are_valid_return_lines(lines),
+            CommandError::InvalidReturnLines,
+        )?;
+        for line in lines {
+            let remaining = self
+                .remaining(&line.product_id)
+                .ok_or(CommandError::NotInOrder)?;
+            require(
+                line.quantity()
+                    .is_some_and(|quantity| quantity <= remaining),
+                CommandError::ExceedsReturnable,
+            )?;
+        }
+        Ok(())
+    }
+    /// Count a recorded return.
+    /// # Errors
+    /// Returns an error without changes if it does not belong to this order or
+    /// exceeds what was left.
+    pub fn record(&mut self, returned: &Return) -> Result<(), EventError> {
+        require(
+            returned.order_id == self.order.id && self.check(&returned.lines).is_ok(),
+            EventError::InvalidReturn,
+        )?;
+        for line in &returned.lines {
+            // `check` limits the sum to the quantity sold, so it cannot overflow.
+            let total = self.returned.entry(line.product_id.clone()).or_default();
+            *total = total.saturating_add(line.quantity().unwrap_or(0));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// Limits also depend on the original order and its earlier returns, which
+    /// the application checks with [`ReturnBalance`].
+    RecordReturn {
+        id: String,
+        order_id: String,
+        lines: Vec<ReturnLine>,
+        reason: String,
+    },
     CreateProduct {
         product: Product,
         opening_quantity: i64,
@@ -164,6 +284,7 @@ pub enum Event {
         reason: Option<String>,
     },
     OrderCommitted(Order),
+    ReturnRecorded(Return),
 }
 /// Ordered historical fact and its application-assigned recording context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +329,19 @@ impl Order {
     /// Returns an error if a line amount or their sum overflows.
     pub fn total(&self) -> Result<i64, AmountOverflow> {
         order_total(&self.lines)
+    }
+    /// Value returned lines at this order's own prices. `None` if a product is
+    /// not in the order, a quantity is invalid or the amount overflows.
+    #[must_use]
+    pub fn return_value(&self, lines: &[ReturnLine]) -> Option<i64> {
+        lines.iter().try_fold(0_i64, |total, returned| {
+            let line = self
+                .lines
+                .iter()
+                .find(|line| line.product_id == returned.product_id)?;
+            let amount = line.unit_price.checked_mul(returned.quantity()?)?;
+            total.checked_add(amount)
+        })
     }
 }
 impl Command {
@@ -291,9 +425,43 @@ impl Command {
                 }
                 require(order_total(lines)? > 0, CommandError::NonPositiveTotal)?;
             }
+            Self::RecordReturn {
+                id,
+                order_id,
+                lines,
+                reason,
+            } => {
+                validate_return(inventory, id, order_id, lines, reason)?;
+            }
         }
         Ok(())
     }
+}
+fn validate_return(
+    inventory: &Inventory,
+    id: &str,
+    order_id: &str,
+    lines: &[ReturnLine],
+    reason: &str,
+) -> Result<(), CommandError> {
+    require(!id.trim().is_empty(), CommandError::InvalidReturnId)?;
+    require(!order_id.trim().is_empty(), CommandError::InvalidOrderId)?;
+    require(is_clean_text(reason, 200), CommandError::InvalidReason)?;
+    require(
+        are_valid_return_lines(lines),
+        CommandError::InvalidReturnLines,
+    )?;
+    for line in lines {
+        let quantity = inventory
+            .quantities
+            .get(&line.product_id)
+            .ok_or(CommandError::UnknownProduct)?;
+        require(
+            quantity.checked_add(line.resaleable).is_some(),
+            CommandError::QuantityOutOfRange,
+        )?;
+    }
+    Ok(())
 }
 impl Inventory {
     /// Position of the last applied event, or zero before the first.
@@ -353,6 +521,18 @@ impl Inventory {
                 id: id.clone(),
                 lines: lines.clone(),
                 payment_method: *payment_method,
+                created_at: occurred_at,
+            })],
+            Command::RecordReturn {
+                id,
+                order_id,
+                lines,
+                reason,
+            } => vec![Event::ReturnRecorded(Return {
+                id: id.clone(),
+                order_id: order_id.clone(),
+                lines: lines.clone(),
+                reason: reason.clone(),
                 created_at: occurred_at,
             })],
         })
@@ -416,6 +596,27 @@ impl Inventory {
                 }
                 order.total()?;
             }
+            // The order's limits are checked separately with `ReturnBalance`.
+            Event::ReturnRecorded(returned) => {
+                require(
+                    !returned.id.is_empty()
+                        && !returned.order_id.is_empty()
+                        && !returned.reason.is_empty()
+                        && returned.created_at >= 0
+                        && are_valid_return_lines(&returned.lines),
+                    EventError::InvalidReturn,
+                )?;
+                for line in &returned.lines {
+                    let quantity = self
+                        .quantities
+                        .get(&line.product_id)
+                        .ok_or(EventError::UnknownProduct)?;
+                    require(
+                        quantity.checked_add(line.resaleable).is_some(),
+                        EventError::InvalidQuantity,
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -450,6 +651,17 @@ impl Inventory {
                         .ok_or(EventError::UnknownProduct)?;
                     *q = q
                         .checked_sub(line.quantity)
+                        .ok_or(EventError::InvalidQuantity)?;
+                }
+            }
+            Event::ReturnRecorded(returned) => {
+                for line in &returned.lines {
+                    let q = self
+                        .quantities
+                        .get_mut(&line.product_id)
+                        .ok_or(EventError::UnknownProduct)?;
+                    *q = q
+                        .checked_add(line.resaleable)
                         .ok_or(EventError::InvalidQuantity)?;
                 }
             }
