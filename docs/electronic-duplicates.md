@@ -54,9 +54,9 @@ Annex V needs these values. They must be saved before the sale is sent to ARCA, 
 
 ### Zero-priced lines conflict with Annex V
 
-Detail field 9 says the unit price "deberá ser mayor a cero, salvo que el campo 7 sea igual a cero". A normal sold item has a quantity above zero, so **a zero-priced line cannot be archived as it stands**. Ticket 10 currently allows one in an order with a positive total.
+Detail field 9 says the unit price "deberá ser mayor a cero, salvo que el campo 7 sea igual a cero". A normal sold item has a quantity above zero, so **a zero-priced line cannot be archived as it stands**. Checkout allows one in an order with a positive total.
 
-**Recommendation:** reject zero-priced lines for now. Keep zero-priced products out of checkout until there is a verified way to record free items. A full-price item with a 100% discount may be the answer, but that needs discount support and confirmation. Do not invent a one-centavo price. **This changes a confirmed rule, so the owner must decide before ticket 10.** It does not settle whether zero-priced lines can be invoiced.
+**Owner decision (2026-12-01):** keep free items for now, and check later what ARCA accepts. A full-price item with a 100% discount may be the answer, but that needs discount support and confirmation. Do not invent a one-centavo price. It is also unverified whether zero-priced lines can be invoiced. **Settle both before real sales.** Replay must keep accepting recorded zero-priced lines, even if new ones are rejected later.
 
 ## Pending
 
@@ -68,6 +68,7 @@ Detail field 9 says the unit price "deberá ser mayor a cero, salvo que el campo
 
 **Before building the archive (ticket 14):**
 - [ ] Read the official text of RG 5801/2025, and recheck every amendment listed for RG 4290 and RG 3685.
+- [ ] Verify how to invoice and archive free items. **If there is no accepted way before launch, reject zero-priced lines.**
 - [ ] Clarify the header record count. Annex V says there is one type 1 record per "ítem de las operaciones", although the fields describe whole vouchers.
 - [ ] Clarify how daily files are grouped into each month's media, and what to do on days with no sales.
 - [ ] Decide how to write accented names in ASCII without losing information.

@@ -21,13 +21,13 @@ Missing: payment method, returns, durable fiscal intent/backlog, ARCA, invoice r
 
 `docs/catalog-design.md`, `docs/database.md` and `GLOSSARY.md` describe the current implementation. `AGENTS.md` and the brief now match it; the brief's regulatory gates still apply. `docs/electronic-duplicates.md` covers what each sale must be able to archive.
 
-Plans 01–08 are in `done/`, but that is not completion evidence: 06 describes superseded reservations, 07 lacks required cross-platform/recovery evidence, and 08 explicitly leaves settings access control open. Do not infer these gates are satisfied.
+Plans 01–09 are in `done/`; 09 is an agreed design. For the older plans, that is not completion evidence: 06 describes superseded reservations, 07 lacks required cross-platform/recovery evidence, and 08 explicitly leaves settings access control open. Do not infer these gates are satisfied.
 
 ## Sequence
 
 | Ticket | Deliverable | Depends on |
 |---|---|---|
-| [09](09-domain-and-event-model.md) | Domain/event/consistency model. **One owner decision left: zero-priced lines** | Current baseline |
+| [09](../done/09-domain-and-event-model.md) | Domain/event/consistency model (agreed) | Current baseline |
 | [10](10-payment-method-checkout.md) | Cash / Card / MP selection through checkout and history | 09 |
 | [11](11-durable-recovery-and-fiscal-intent.md) | Local restart checks and visible fiscal backlog with fake adapter | 10 |
 | [12](12-returns-and-corrections.md) | Linked returns and fiscal correction intent | 11 |
@@ -37,7 +37,7 @@ Plans 01–08 are in `done/`, but that is not completion evidence: 06 describes 
 
 [999](999-release-notes.md) lists work deferred until before release. It is not part of this sequence.
 
-The [first archive review](../../../docs/electronic-duplicates.md) is done. Answer its "before ticket 11" questions before fixing what a fiscal record stores; ticket 10 only needs the zero-price decision. Other regulatory work in 13/14 can run alongside local implementation; do not defer discovering a required archival field until after building fiscal payloads. Each ticket has internal checkpoints; ship one tested checkpoint at a time, not the whole backlog in one change.
+The [first archive review](../../../docs/electronic-duplicates.md) is done. Answer its "before ticket 11" questions before fixing what a fiscal record stores; ticket 10 does not depend on them. Free items stay allowed for now; settle how to invoice and archive them in 13/14. Other regulatory work in 13/14 can run alongside local implementation; do not defer discovering a required archival field until after building fiscal payloads. Each ticket has internal checkpoints; ship one tested checkpoint at a time, not the whole backlog in one change.
 
 ## Shared constraints
 

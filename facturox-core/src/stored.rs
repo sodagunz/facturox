@@ -2,7 +2,7 @@
 //! domain field cannot change stored data. Decoding rejects unknown fields and
 //! requires nullable keys to be present, so no recorded value is dropped.
 use crate::{
-    domain::{Command, Event, Order, OrderLine, Product},
+    domain::{Command, Event, Order, OrderLine, PaymentMethod, Product},
     error::StorageError,
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -32,10 +32,17 @@ struct StoredLine {
     quantity: i64,
 }
 #[derive(Serialize, Deserialize)]
+enum StoredPaymentMethod {
+    Cash,
+    Card,
+    Mp,
+}
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredOrder {
     id: String,
     lines: Vec<StoredLine>,
+    payment_method: StoredPaymentMethod,
     created_at: i64,
 }
 #[derive(Serialize, Deserialize)]
@@ -48,7 +55,7 @@ enum StoredEvent {
         #[serde(deserialize_with = "required_nullable")]
         reason: Option<String>,
     },
-    OrderCreated(StoredOrder),
+    OrderCommitted(StoredOrder),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,9 +70,10 @@ enum StoredCommand {
         #[serde(deserialize_with = "required_nullable")]
         reason: Option<String>,
     },
-    CreateOrder {
+    CommitOrder {
         id: String,
         lines: Vec<StoredLine>,
+        payment_method: StoredPaymentMethod,
     },
 }
 
@@ -98,6 +106,24 @@ impl From<StoredProduct> for Product {
             name,
             barcode,
             price,
+        }
+    }
+}
+impl From<PaymentMethod> for StoredPaymentMethod {
+    fn from(method: PaymentMethod) -> Self {
+        match method {
+            PaymentMethod::Cash => Self::Cash,
+            PaymentMethod::Card => Self::Card,
+            PaymentMethod::Mp => Self::Mp,
+        }
+    }
+}
+impl From<StoredPaymentMethod> for PaymentMethod {
+    fn from(method: StoredPaymentMethod) -> Self {
+        match method {
+            StoredPaymentMethod::Cash => Self::Cash,
+            StoredPaymentMethod::Card => Self::Card,
+            StoredPaymentMethod::Mp => Self::Mp,
         }
     }
 }
@@ -149,13 +175,15 @@ impl From<Event> for StoredEvent {
                 delta,
                 reason,
             },
-            Event::OrderCreated(Order {
+            Event::OrderCommitted(Order {
                 id,
                 lines,
+                payment_method,
                 created_at,
-            }) => Self::OrderCreated(StoredOrder {
+            }) => Self::OrderCommitted(StoredOrder {
                 id,
                 lines: convert_lines(lines),
+                payment_method: payment_method.into(),
                 created_at,
             }),
         }
@@ -174,13 +202,15 @@ impl From<StoredEvent> for Event {
                 delta,
                 reason,
             },
-            StoredEvent::OrderCreated(StoredOrder {
+            StoredEvent::OrderCommitted(StoredOrder {
                 id,
                 lines,
+                payment_method,
                 created_at,
-            }) => Self::OrderCreated(Order {
+            }) => Self::OrderCommitted(Order {
                 id,
                 lines: convert_lines(lines),
+                payment_method: payment_method.into(),
                 created_at,
             }),
         }
@@ -205,9 +235,14 @@ impl From<Command> for StoredCommand {
                 delta,
                 reason,
             },
-            Command::CreateOrder { id, lines } => Self::CreateOrder {
+            Command::CommitOrder {
+                id,
+                lines,
+                payment_method,
+            } => Self::CommitOrder {
                 id,
                 lines: convert_lines(lines),
+                payment_method: payment_method.into(),
             },
         }
     }
@@ -231,9 +266,14 @@ impl From<StoredCommand> for Command {
                 delta,
                 reason,
             },
-            StoredCommand::CreateOrder { id, lines } => Self::CreateOrder {
+            StoredCommand::CommitOrder {
+                id,
+                lines,
+                payment_method,
+            } => Self::CommitOrder {
                 id,
                 lines: convert_lines(lines),
+                payment_method: payment_method.into(),
             },
         }
     }
@@ -271,12 +311,12 @@ mod tests {
         r#"{"ProductCreated":{"id":"p","name":"Tea","barcode":null,"price":100}}"#,
         r#"{"ProductCreated":{"id":"q","name":"Yerba","barcode":"779","price":250}}"#,
         r#"{"ProductQuantityAdjusted":{"product_id":"p","delta":-2,"reason":"Damaged"}}"#,
-        r#"{"OrderCreated":{"id":"o","lines":[{"product_id":"p","name":"Tea","unit_price":100,"quantity":2}],"created_at":1234}}"#,
+        r#"{"OrderCommitted":{"id":"o","lines":[{"product_id":"p","name":"Tea","unit_price":100,"quantity":2}],"payment_method":"Cash","created_at":1234}}"#,
     ];
     const COMMANDS: [&str; 3] = [
         r#"{"CreateProduct":{"product":{"id":"p","name":"Tea","barcode":null,"price":100},"opening_quantity":3}}"#,
         r#"{"AdjustProductQuantity":{"product_id":"p","delta":5,"reason":null}}"#,
-        r#"{"CreateOrder":{"id":"o","lines":[{"product_id":"p","name":"Tea","unit_price":100,"quantity":2}]}}"#,
+        r#"{"CommitOrder":{"id":"o","lines":[{"product_id":"p","name":"Tea","unit_price":100,"quantity":2}],"payment_method":"Mp"}}"#,
     ];
 
     #[test]
@@ -292,7 +332,7 @@ mod tests {
         }
         assert_eq!(
             decode_event(EVENTS[3]).unwrap(),
-            Event::OrderCreated(Order {
+            Event::OrderCommitted(Order {
                 id: "o".into(),
                 lines: vec![OrderLine {
                     product_id: "p".into(),
@@ -300,6 +340,7 @@ mod tests {
                     unit_price: 100,
                     quantity: 2,
                 }],
+                payment_method: PaymentMethod::Cash,
                 created_at: 1234,
             })
         );
@@ -342,7 +383,7 @@ mod tests {
                 .unwrap()
                 .as_object_mut()
                 .unwrap()
-                .insert("payment_method".into(), "Cash".into());
+                .insert("unexpected".into(), "value".into());
             assert!(!decodes(&extra.to_string()), "accepted {extra}");
             for key in fields.keys() {
                 let mut missing = original.clone();
@@ -354,6 +395,25 @@ mod tests {
                     .remove(key);
                 assert!(!decodes(&missing.to_string()), "accepted {missing}");
             }
+        }
+    }
+    #[test]
+    fn payment_methods_have_fixed_names_and_unknown_ones_are_rejected() {
+        for (name, method) in [
+            ("Cash", PaymentMethod::Cash),
+            ("Card", PaymentMethod::Card),
+            ("Mp", PaymentMethod::Mp),
+        ] {
+            let json = EVENTS[3].replace("Cash", name);
+            let event = decode_event(&json).unwrap();
+            assert!(
+                matches!(&event, Event::OrderCommitted(order) if order.payment_method == method)
+            );
+            assert_eq!(encode_event(&event).unwrap(), json);
+        }
+        for invalid in [r#""Cheque""#, r#""cash""#, r#""""#, "null"] {
+            assert!(decode_event(&EVENTS[3].replace(r#""Cash""#, invalid)).is_err());
+            assert!(decode_command(&COMMANDS[2].replace(r#""Mp""#, invalid)).is_err());
         }
     }
     #[test]

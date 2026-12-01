@@ -6,7 +6,7 @@ use crate::{
 };
 use facturox_core::{
     backend::{Receipt, Request},
-    domain::{Command, CommandError, Product},
+    domain::{Command, CommandError, PaymentMethod, Product},
     error::{ExecuteError, Rejection, SettingsError, StorageError},
 };
 fn pending() -> App {
@@ -14,9 +14,10 @@ fn pending() -> App {
         pending: Some(Request {
             operation_id: "operation".into(),
 
-            command: Command::CreateOrder {
+            command: Command::CommitOrder {
                 id: "order".into(),
                 lines: vec![],
+                payment_method: PaymentMethod::Cash,
             },
         }),
         active: Some(1),
@@ -184,7 +185,7 @@ async fn uncertain_committed_response_retries_identical_request_exactly_once() {
         .unwrap();
     let request = Request {
         operation_id: "checkout".into(),
-        command: Command::CreateOrder {
+        command: Command::CommitOrder {
             id: "order".into(),
             lines: vec![OrderLine {
                 product_id: "p".into(),
@@ -192,6 +193,7 @@ async fn uncertain_committed_response_retries_identical_request_exactly_once() {
                 unit_price: 100,
                 quantity: 1,
             }],
+            payment_method: PaymentMethod::Cash,
         },
     };
     let mut calls = 0;
@@ -292,9 +294,10 @@ async fn receipt_gap_automatically_synchronizes_and_never_restores_confirmed_dra
         .unwrap();
     app.draft.add(&product).unwrap();
     let request = app.pending.as_mut().unwrap();
-    request.command = Command::CreateOrder {
+    request.command = Command::CommitOrder {
         id: "order".into(),
         lines: app.draft.lines.clone(),
+        payment_method: PaymentMethod::Cash,
     };
     let receipt = backend.execute(request.clone()).await.unwrap();
     // The frontend missed product creation, so the order receipt alone cannot apply.
@@ -582,6 +585,7 @@ async fn older_orders_load_while_locked_without_hiding_the_warning() {
         order: Order {
             id: sequence.to_string(),
             lines: vec![],
+            payment_method: PaymentMethod::Cash,
             created_at: 0,
         },
     };
@@ -624,4 +628,137 @@ async fn older_orders_load_while_locked_without_hiding_the_warning() {
     assert!(app.pending.is_some());
     assert!(!app.editable());
     assert_eq!(app.update(Message::LoadOlder).units(), 0);
+}
+
+fn tea() -> Product {
+    Product {
+        id: "p".into(),
+        name: "Tea".into(),
+        barcode: None,
+        price: 100,
+    }
+}
+
+#[test]
+fn payment_choice_is_local_and_never_carries_to_another_order() {
+    use crate::state::Screen;
+    let mut app = App::default();
+    stock(&mut app, tea());
+    // Nothing to pay for yet.
+    let _ = app.update(Message::SelectPayment(PaymentMethod::Cash));
+    assert_eq!(app.draft.payment_method, None);
+    let _ = app.update(Message::Add("p".into()));
+    assert_eq!(app.draft.payment_method, None);
+    for method in crate::PAYMENT_METHODS {
+        assert_eq!(app.update(Message::SelectPayment(method)).units(), 0);
+        assert_eq!(app.draft.payment_method, Some(method));
+        assert!(app.pending.is_none() && app.active.is_none());
+    }
+    // A shortcut must not change a choice the cashier cannot see.
+    app.screen = Screen::Settings;
+    let _ = app.update(Message::SelectPayment(PaymentMethod::Cash));
+    assert_eq!(app.draft.payment_method, Some(PaymentMethod::Mp));
+    app.screen = Screen::Catalog;
+    for clear in [Message::Minus("p".into()), Message::Discard] {
+        let _ = app.update(Message::Add("p".into()));
+        let _ = app.update(Message::SelectPayment(PaymentMethod::Card));
+        app.draft.lines.truncate(1);
+        if let Some(line) = app.draft.lines.first_mut() {
+            line.quantity = 1;
+        }
+        let _ = app.update(clear);
+        assert_eq!(app.draft.lines.len(), 0);
+        assert_eq!(app.draft.payment_method, None);
+    }
+}
+
+#[tokio::test]
+async fn checkout_requires_a_method_and_freezes_the_submitted_one() {
+    use facturox_core::backend::Backend;
+    let directory = tempfile::tempdir().unwrap();
+    let backend = Backend::open(directory.path().join("test.sqlite"))
+        .await
+        .unwrap();
+    let create = Request {
+        operation_id: "product".into(),
+        command: Command::CreateProduct {
+            product: tea(),
+            opening_quantity: 5,
+        },
+    };
+    backend.execute(create).await.unwrap();
+    let mut app = App {
+        inventory: backend.snapshot().await.unwrap(),
+        backend: Some(backend.clone()),
+        ..App::default()
+    };
+    let _ = app.update(Message::Add("p".into()));
+    assert_eq!(app.update(Message::Checkout).units(), 0);
+    assert!(app.pending.is_none());
+
+    let _ = app.update(Message::SelectPayment(PaymentMethod::Mp));
+    assert_eq!(app.update(Message::Checkout).units(), 1);
+    let request = app.pending.clone().unwrap();
+    assert!(matches!(
+        &request.command,
+        Command::CommitOrder {
+            payment_method: PaymentMethod::Mp,
+            ..
+        }
+    ));
+    // Neither a second click nor a new choice changes the submitted request.
+    assert_eq!(app.update(Message::Checkout).units(), 0);
+    let _ = app.update(Message::SelectPayment(PaymentMethod::Cash));
+    assert_eq!(app.pending, Some(request.clone()));
+    assert_eq!(app.draft.payment_method, Some(PaymentMethod::Mp));
+
+    // A definite rejection keeps the lines and method for another attempt.
+    let id = request.operation_id;
+    let token = app.active.unwrap();
+    let rejected = Err(ExecuteError::Rejected(Rejection::Command(
+        CommandError::StalePrice,
+    )));
+    let _ = app.update(Message::Completed(token, id, rejected));
+    assert_eq!(app.draft.lines.len(), 1);
+    assert_eq!(app.draft.payment_method, Some(PaymentMethod::Mp));
+
+    // An unknown outcome locks both, and success then clears them.
+    let _ = app.update(Message::Checkout);
+    let request = app.pending.clone().unwrap();
+    let token = app.active.unwrap();
+    let unknown = Err(ExecuteError::CommitUnknown("io".into()));
+    let _ = app.update(Message::Completed(
+        token,
+        request.operation_id.clone(),
+        unknown,
+    ));
+    let _ = app.update(Message::SelectPayment(PaymentMethod::Cash));
+    assert_eq!(app.pending, Some(request.clone()));
+    assert_eq!(app.draft.payment_method, Some(PaymentMethod::Mp));
+    let receipt = backend.execute(request.clone()).await.unwrap();
+    app.active = Some(token);
+    let _ = app.update(Message::Completed(token, request.operation_id, Ok(receipt)));
+    assert_eq!(app.draft.lines.len(), 0);
+    assert_eq!(app.draft.payment_method, None);
+    let recorded = &app.history.orders.first().unwrap().order;
+    assert_eq!(recorded.payment_method, PaymentMethod::Mp);
+}
+
+#[test]
+fn payment_shortcuts_ignore_modified_keys() {
+    use crate::{PAYMENT_METHODS, payment_key, shortcut};
+    use iced::keyboard::{Key, Modifiers, key::Named};
+    for method in PAYMENT_METHODS {
+        let key = Key::Named(payment_key(method).0);
+        assert!(matches!(
+            shortcut(&key, Modifiers::empty()),
+            Some(Message::SelectPayment(chosen)) if chosen == method
+        ));
+        assert!(shortcut(&key, Modifiers::ALT).is_none());
+    }
+    assert!(matches!(
+        shortcut(&Key::Named(Named::Tab), Modifiers::SHIFT),
+        Some(Message::Focus(true))
+    ));
+    assert!(shortcut(&Key::Named(Named::Enter), Modifiers::empty()).is_none());
 }

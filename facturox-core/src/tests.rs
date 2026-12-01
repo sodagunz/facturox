@@ -4,7 +4,7 @@
 )]
 use crate::{
     backend::{Backend, Request},
-    domain::{Command, CommandError, Event, Inventory, Order, OrderLine, Product},
+    domain::{Command, CommandError, Event, Inventory, Order, OrderLine, PaymentMethod, Product},
     error::{ExecuteError, Rejection, SettingsError, StorageError},
 };
 use sqlx::{Connection, SqliteConnection};
@@ -44,7 +44,7 @@ fn request(id: &str, command: Command) -> Request {
     }
 }
 fn order() -> Command {
-    Command::CreateOrder {
+    Command::CommitOrder {
         id: "order".into(),
         lines: vec![OrderLine {
             product_id: "p".into(),
@@ -52,6 +52,7 @@ fn order() -> Command {
             unit_price: 100,
             quantity: 1,
         }],
+        payment_method: PaymentMethod::Cash,
     }
 }
 #[test]
@@ -122,9 +123,10 @@ fn quotes_and_amounts_are_validated_without_repricing() {
     assert!(
         inventory
             .decide(
-                &Command::CreateOrder {
+                &Command::CommitOrder {
                     id: "o".into(),
-                    lines: lines.clone()
+                    lines: lines.clone(),
+                    payment_method: PaymentMethod::Cash,
                 },
                 0
             )
@@ -135,9 +137,10 @@ fn quotes_and_amounts_are_validated_without_repricing() {
     assert!(
         inventory
             .decide(
-                &Command::CreateOrder {
+                &Command::CommitOrder {
                     id: "o".into(),
-                    lines
+                    lines,
+                    payment_method: PaymentMethod::Cash,
                 },
                 0
             )
@@ -146,9 +149,10 @@ fn quotes_and_amounts_are_validated_without_repricing() {
     assert!(
         inventory
             .decide(
-                &Command::CreateOrder {
+                &Command::CommitOrder {
                     id: "o".into(),
-                    lines: vec![]
+                    lines: vec![],
+                    payment_method: PaymentMethod::Cash,
                 },
                 0
             )
@@ -172,14 +176,15 @@ fn quotes_and_amounts_are_validated_without_repricing() {
     assert!(
         expensive
             .decide(
-                &Command::CreateOrder {
+                &Command::CommitOrder {
                     id: "o".into(),
                     lines: vec![OrderLine {
                         product_id: p.id,
                         name: p.name,
                         unit_price: p.price,
                         quantity: 2
-                    }]
+                    }],
+                    payment_method: PaymentMethod::Cash,
                 },
                 0
             )
@@ -254,7 +259,7 @@ async fn independent_writers_cannot_oversell() {
     .unwrap();
     let ra = request("a", order());
     let mut rb = request("b", order());
-    if let Command::CreateOrder { id, .. } = &mut rb.command {
+    if let Command::CommitOrder { id, .. } = &mut rb.command {
         *id = "second".into();
     }
     let (first, second) = tokio::join!(a.execute(ra), b.execute(rb));
@@ -267,12 +272,13 @@ async fn independent_writers_cannot_oversell() {
     assert!(matches!(
         a.execute(request(
             "empty",
-            Command::CreateOrder {
+            Command::CommitOrder {
                 id: "third".into(),
                 lines: match order() {
-                    Command::CreateOrder { lines, .. } => lines,
+                    Command::CommitOrder { lines, .. } => lines,
                     _ => vec![],
-                }
+                },
+                payment_method: PaymentMethod::Cash,
             }
         ))
         .await,
@@ -429,7 +435,7 @@ fn historical_order_replay_does_not_revalidate_current_catalog_quotes() {
         inventory.apply(&event).unwrap();
     }
     let events = inventory.decide(&order(), 1234).unwrap();
-    let [Event::OrderCreated(historical)] = events.as_slice() else {
+    let [Event::OrderCommitted(historical)] = events.as_slice() else {
         panic!("expected one order event");
     };
     assert_eq!(historical.created_at, 1234);
@@ -447,14 +453,14 @@ fn historical_order_replay_does_not_revalidate_current_catalog_quotes() {
     }
     assert!(inventory.decide(&order(), 0).is_err());
     inventory
-        .apply(&Event::OrderCreated(historical.clone()))
+        .apply(&Event::OrderCommitted(historical.clone()))
         .unwrap();
     assert_eq!(inventory.quantity("p"), Some(2));
     let before = inventory.clone();
     let mut invalid = historical.clone();
     invalid.id = "bad".into();
     invalid.lines.first_mut().unwrap().quantity = 0;
-    assert!(inventory.apply(&Event::OrderCreated(invalid)).is_err());
+    assert!(inventory.apply(&Event::OrderCommitted(invalid)).is_err());
     assert_eq!(inventory, before);
 }
 
@@ -489,7 +495,7 @@ async fn cached_commands_and_snapshot_reconcile_external_commits() {
     assert_eq!(b.state.lock().await.reloads, 1);
     assert_eq!(a.state.lock().await.inventory.sequence(), 3);
     let mut command = order();
-    if let Command::CreateOrder { id, .. } = &mut command {
+    if let Command::CommitOrder { id, .. } = &mut command {
         *id = "second".into();
     }
     let applied = a.execute(request("stale", command)).await.unwrap();
@@ -689,6 +695,7 @@ fn order_totals_are_computed_and_checked() {
             unit_price: 100,
             quantity: 2,
         }],
+        payment_method: PaymentMethod::Cash,
         created_at: 0,
     };
     assert_eq!(order.total().unwrap(), 200);
@@ -888,7 +895,7 @@ async fn order_history_pages_cover_every_order_once_newest_first() {
             assert_eq!(page.older_before, None);
         }
         let mut command = order();
-        if let Command::CreateOrder { id, .. } = &mut command {
+        if let Command::CommitOrder { id, .. } = &mut command {
             *id = format!("order-{index}");
         }
         b.execute(request(&format!("op-{index}"), command))
@@ -921,4 +928,126 @@ async fn different_schema_is_incompatible_rather_than_corrupt() {
         Backend::open(&path).await,
         Err(StorageError::Incompatible(_))
     ));
+}
+
+#[tokio::test]
+async fn payment_methods_survive_retry_reopen_and_rebuild() {
+    for method in [PaymentMethod::Cash, PaymentMethod::Card, PaymentMethod::Mp] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("method.sqlite");
+        let b = Backend::open(&path).await.unwrap();
+        b.execute(request("create", create())).await.unwrap();
+        let with_method = |method| {
+            let mut command = order();
+            if let Command::CommitOrder { payment_method, .. } = &mut command {
+                *payment_method = method;
+            }
+            request("order", command)
+        };
+        let receipt = b.execute(with_method(method)).await.unwrap();
+        drop(b);
+        let b = Backend::open(&path).await.unwrap();
+        b.rebuild_projections().await.unwrap();
+        assert_eq!(b.execute(with_method(method)).await.unwrap(), receipt);
+        let other = if method == PaymentMethod::Cash {
+            PaymentMethod::Card
+        } else {
+            PaymentMethod::Cash
+        };
+        assert_eq!(
+            b.execute(with_method(other)).await,
+            Err(ExecuteError::OperationConflict)
+        );
+        let history = b.order_history(None).await.unwrap();
+        assert_eq!(history.orders.len(), 1);
+        let recorded = &history.orders.first().unwrap().order;
+        assert_eq!(recorded.payment_method, method);
+        assert_eq!(recorded.total(), Ok(100));
+        assert_eq!(b.snapshot().await.unwrap().quantity("p"), Some(2));
+    }
+}
+
+#[tokio::test]
+async fn free_items_need_a_positive_order_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Backend::open(dir.path().join("free.sqlite")).await.unwrap();
+    b.execute(request("create", create())).await.unwrap();
+    b.execute(request(
+        "free",
+        Command::CreateProduct {
+            product: Product {
+                id: "free".into(),
+                name: "Sample".into(),
+                barcode: None,
+                price: 0,
+            },
+            opening_quantity: 5,
+        },
+    ))
+    .await
+    .unwrap();
+    let free = OrderLine {
+        product_id: "free".into(),
+        name: "Sample".into(),
+        unit_price: 0,
+        quantity: 1,
+    };
+    let before = b.snapshot().await.unwrap();
+    let only_free = Command::CommitOrder {
+        id: "only-free".into(),
+        lines: vec![free.clone()],
+        payment_method: PaymentMethod::Card,
+    };
+    assert_eq!(
+        b.execute(request("only-free", only_free)).await,
+        Err(ExecuteError::Rejected(Rejection::Command(
+            CommandError::NonPositiveTotal
+        )))
+    );
+    assert_eq!(b.snapshot().await.unwrap(), before);
+    assert_eq!(b.order_history(None).await.unwrap().orders, []);
+    let mut mixed = order();
+    if let Command::CommitOrder { lines, .. } = &mut mixed {
+        lines.push(free);
+    }
+    b.execute(request("mixed", mixed)).await.unwrap();
+    let after = b.snapshot().await.unwrap();
+    assert_eq!(after.quantity("free"), Some(4));
+    assert_eq!(after.quantity("p"), Some(2));
+}
+
+#[tokio::test]
+async fn adjustment_reasons_are_limited_for_commands_but_not_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Backend::open(dir.path().join("reason.sqlite"))
+        .await
+        .unwrap();
+    b.execute(request("create", create())).await.unwrap();
+    let adjust = |reason: Option<String>| Command::AdjustProductQuantity {
+        product_id: "p".into(),
+        delta: 1,
+        reason,
+    };
+    for reason in ["", " ", " Damaged", "bad\nline", &"ñ".repeat(201)] {
+        assert_eq!(
+            b.execute(request("bad", adjust(Some(reason.into())))).await,
+            Err(ExecuteError::Rejected(Rejection::Command(
+                CommandError::InvalidReason
+            )))
+        );
+        // Already recorded facts stay readable if the command rule changes.
+        let mut inventory = b.snapshot().await.unwrap();
+        inventory
+            .apply(&Event::ProductQuantityAdjusted {
+                product_id: "p".into(),
+                delta: 1,
+                reason: Some(reason.into()),
+            })
+            .unwrap();
+    }
+    assert_eq!(b.snapshot().await.unwrap().quantity("p"), Some(3));
+    for (id, reason) in [("none", None), ("longest", Some("ñ".repeat(200)))] {
+        b.execute(request(id, adjust(reason))).await.unwrap();
+    }
+    assert_eq!(b.snapshot().await.unwrap().quantity("p"), Some(5));
 }

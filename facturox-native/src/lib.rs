@@ -7,8 +7,12 @@ mod state;
 mod tests;
 mod update;
 mod view;
-use facturox_core::domain::{OrderLine, Product};
-use iced::{Subscription, keyboard, window};
+use facturox_core::domain::{OrderLine, PaymentMethod, Product};
+use iced::{
+    Subscription,
+    keyboard::{self, Key, Modifiers, key::Named},
+    window,
+};
 use messages::Message;
 use state::App;
 
@@ -16,6 +20,8 @@ use state::App;
 #[derive(Debug, Clone, Default)]
 struct Draft {
     lines: Vec<OrderLine>,
+    /// Chosen for this order only; never defaulted or carried to the next one.
+    payment_method: Option<PaymentMethod>,
 }
 
 impl Draft {
@@ -38,14 +44,37 @@ impl Draft {
     }
 }
 
+/// Payment shortcuts. Buttons cannot take keyboard focus, so these are the
+/// keyboard route. Modified keys are left to the operating system.
+const fn payment_key(method: PaymentMethod) -> (Named, &'static str) {
+    match method {
+        PaymentMethod::Cash => (Named::F6, "F6"),
+        PaymentMethod::Card => (Named::F7, "F7"),
+        PaymentMethod::Mp => (Named::F8, "F8"),
+    }
+}
+const PAYMENT_METHODS: [PaymentMethod; 3] =
+    [PaymentMethod::Cash, PaymentMethod::Card, PaymentMethod::Mp];
+
+fn shortcut(key: &Key, modifiers: Modifiers) -> Option<Message> {
+    let Key::Named(named) = key else {
+        return None;
+    };
+    if *named == Named::Tab {
+        return Some(Message::Focus(modifiers.shift()));
+    }
+    PAYMENT_METHODS
+        .into_iter()
+        .find(|method| modifiers.is_empty() && payment_key(*method).0 == *named)
+        .map(Message::SelectPayment)
+}
+
 fn subscription(_: &App) -> Subscription<Message> {
     Subscription::batch([
         iced::event::listen_with(|event, _, _| match event {
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Tab),
-                modifiers,
-                ..
-            }) => Some(Message::Focus(modifiers.shift())),
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                shortcut(&key, modifiers)
+            }
             _ => None,
         }),
         window::resize_events().map(|(_, size)| Message::Resize(size.width)),

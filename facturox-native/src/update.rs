@@ -1,7 +1,7 @@
 use crate::{
     Draft,
     messages::{BackendHandle, Loaded, Message, ReadState},
-    state::{App, Field},
+    state::{App, Field, Screen},
 };
 use facturox_core::{
     backend::{Backend, Receipt, RecordedOrder, Request},
@@ -113,7 +113,7 @@ impl App {
     fn committed(&mut self, receipt: &Receipt, request: &Request) -> bool {
         // A successful backend result is definitive even if this read model is stale.
         match request.command {
-            Command::CreateOrder { .. } => self.draft = Draft::default(),
+            Command::CommitOrder { .. } => self.draft = Draft::default(),
             Command::CreateProduct { .. } => {
                 self.name.clear();
                 self.barcode.clear();
@@ -138,7 +138,7 @@ impl App {
             {
                 return false;
             }
-            if let Event::OrderCreated(order) = &envelope.event {
+            if let Event::OrderCommitted(order) = &envelope.event {
                 orders.push(RecordedOrder {
                     sequence: envelope.sequence,
                     order: order.clone(),
@@ -307,6 +307,7 @@ impl App {
                             | Message::Select(_)
                             | Message::Add(_)
                             | Message::Minus(_)
+                            | Message::SelectPayment(_)
                             | Message::Discard
                     ) =>
             {
@@ -349,6 +350,16 @@ impl App {
                             line.quantity = line.quantity.saturating_sub(1);
                         }
                         self.draft.lines.retain(|l| l.quantity > 0);
+                        if self.draft.lines.is_empty() {
+                            self.draft = Draft::default();
+                        }
+                    }
+                    // The shortcut works on every screen, so ignore it where the
+                    // choice is not visible.
+                    Message::SelectPayment(method)
+                        if self.screen == Screen::Catalog && !self.draft.lines.is_empty() =>
+                    {
+                        self.draft.payment_method = Some(method);
                     }
                     Message::Discard => self.draft = Draft::default(),
                     _ => {}
@@ -356,10 +367,13 @@ impl App {
             }
             other if self.editable() => match other {
                 Message::Checkout if !self.draft.lines.is_empty() => {
-                    return self.submit(Command::CreateOrder {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        lines: self.draft.lines.clone(),
-                    });
+                    if let Some(payment_method) = self.draft.payment_method {
+                        return self.submit(Command::CommitOrder {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            lines: self.draft.lines.clone(),
+                            payment_method,
+                        });
+                    }
                 }
                 Message::Create => {
                     match (pesos(&self.price), self.opening.trim().parse::<i64>().or_else(|e| if self.opening.trim().is_empty() { Ok(0) } else { Err(e) })) {
