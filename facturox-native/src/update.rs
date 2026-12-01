@@ -11,6 +11,24 @@ use facturox_core::{
 };
 use iced::{Task, widget};
 
+pub fn return_quantity(value: &str) -> Result<i64, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0)
+        .ok_or("Enter nonnegative whole-unit quantities")
+}
+
+pub fn exceeds_returnable(resaleable: i64, damaged: i64, remaining: i64) -> bool {
+    resaleable
+        .checked_add(damaged)
+        .is_none_or(|total| total > remaining)
+}
+
 pub fn pesos(value: &str) -> Result<i64, String> {
     let normalized = value.trim().replace(',', ".");
     let (whole, fraction) = normalized.split_once('.').unwrap_or((&normalized, ""));
@@ -92,21 +110,14 @@ impl App {
             .iter()
             .find(|order| order.sequence == draft.sequence)
             .ok_or("The original order is no longer visible")?;
-        let parse = |value: &str| {
-            let value = value.trim();
-            if value.is_empty() {
-                return Ok(0);
-            }
-            value
-                .parse::<i64>()
-                .ok()
-                .filter(|n| *n >= 0)
-                .ok_or("Enter nonnegative whole-unit quantities")
-        };
+
         let mut lines = Vec::new();
         for (product_id, [resaleable, damaged]) in &draft.quantities {
-            let resaleable = parse(resaleable)?;
-            let damaged = parse(damaged)?;
+            let resaleable = return_quantity(resaleable)?;
+            let damaged = return_quantity(damaged)?;
+            if exceeds_returnable(resaleable, damaged, order.returnable(product_id)) {
+                return Err("Return quantities exceed the units remaining on the order");
+            }
             if resaleable != 0 || damaged != 0 {
                 lines.push(ReturnLine {
                     product_id: product_id.clone(),
@@ -521,7 +532,8 @@ impl App {
                     });
                 }
                 Message::CancelReturn => self.return_draft = None,
-                Message::ReturnQuantity(id, damaged, value) => {
+                Message::ReturnQuantity(id, damaged, mut value) => {
+                    value.retain(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | ' ' | '\''));
                     if let Some(draft) = &mut self.return_draft {
                         let [resaleable, non_resaleable] = draft.quantities.entry(id).or_default();
                         *(if damaged { non_resaleable } else { resaleable }) = value;

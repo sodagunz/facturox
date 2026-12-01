@@ -23,7 +23,7 @@ use crate::{
     messages::Message,
     payment_key, product_search,
     state::{App, Field, INVOICING_AVAILABLE, Screen},
-    update::total,
+    update::{exceeds_returnable, return_quantity, total},
 };
 use facturox_core::{backend::RecordedOrder, domain::PaymentMethod};
 use iced::{
@@ -376,28 +376,48 @@ impl App {
         for line in &recorded.order.lines {
             let remaining = recorded.returnable(&line.product_id);
             let quantities = draft.quantities.get(&line.product_id);
-            let resaleable = iced::widget::text_input(
-                "Resaleable units",
-                quantities.map_or("", |[value, _]| value.as_str()),
-            )
-            .on_input_maybe((enabled && remaining > 0).then_some({
-                |value| Message::ReturnQuantity(line.product_id.clone(), false, value)
-            }));
+            let line_enabled = enabled && remaining > 0;
+            let submit = line_enabled.then_some(Message::SubmitReturn);
+            let resaleable =
+                iced::widget::text_input(
+                    "Resaleable units",
+                    quantities.map_or("", |[value, _]| value.as_str()),
+                )
+                .on_input_maybe(line_enabled.then_some(|value| {
+                    Message::ReturnQuantity(line.product_id.clone(), false, value)
+                }))
+                .on_submit_maybe(submit.clone());
             let damaged =
                 iced::widget::text_input(
                     "Damaged units",
                     quantities.map_or("", |[_, value]| value.as_str()),
                 )
-                .on_input_maybe((enabled && remaining > 0).then_some(|value| {
+                .on_input_maybe(line_enabled.then_some(|value| {
                     Message::ReturnQuantity(line.product_id.clone(), true, value)
-                }));
+                }))
+                .on_submit_maybe(submit);
             form = form
                 .push(text(format!("{} · {remaining} returnable", line.name)))
                 .push(row![resaleable, damaged].spacing(4));
+            if quantities.is_some_and(|[resaleable, damaged]| {
+                match (return_quantity(resaleable), return_quantity(damaged)) {
+                    (Ok(resaleable), Ok(damaged)) => {
+                        exceeds_returnable(resaleable, damaged, remaining)
+                    }
+                    _ => false,
+                }
+            }) {
+                form = form.push(text("Exceeds remaining units").style(|theme| {
+                    iced::widget::text::Style {
+                        color: Some(palette::tokens(theme).danger),
+                    }
+                }));
+            }
         }
         form.push(
             iced::widget::text_input("Reason", &draft.reason)
-                .on_input_maybe(enabled.then_some(Message::ReturnReason)),
+                .on_input_maybe(enabled.then_some(Message::ReturnReason))
+                .on_submit_maybe(enabled.then_some(Message::SubmitReturn)),
         )
         .push(
             row![
