@@ -1,6 +1,6 @@
 # Checkout event model
 
-Design for [ticket 09](../.agents/plans/backlog/09-domain-and-event-model.md), not current behavior. **Confirmed scope: whole units only; an order total must be positive.** Cash, Card and MP are the requested methods. Cash, Card and MP are order metadata only; payment processing and confirmation are out of scope.
+Design from [ticket 09](../.agents/plans/done/09-domain-and-event-model.md), agreed 2026-12-01. Ticket 10's order and payment method are implemented; the fiscal, return and print parts are not. **Confirmed scope: whole units only; an order total must be positive.** Cash, Card and MP are the requested methods. Cash, Card and MP are order metadata only; payment processing and confirmation are out of scope.
 
 ## What commits together
 
@@ -36,7 +36,7 @@ struct OrderCommitted {
 }
 ```
 
-Require unique nonempty lines, positive quantities, checked integer-centavo arithmetic and total `> 0`. An entirely free basket cannot enter checkout. **Open:** zero-priced lines in a positive-total order are currently allowed, but [conflict with the archive format](electronic-duplicates.md#zero-priced-lines-conflict-with-annex-v). Ticket 09 recommends rejecting them. Do not invent a fiscal classification for samples. Validate captured name and price against the current catalog on submission; stale quotes require review, not silent repricing. Replay uses captured values, not current prices. Quantity cannot go negative; the entire order fails if any line is short.
+Require unique nonempty lines, positive quantities, checked integer-centavo arithmetic and total `> 0`. An entirely free basket cannot enter checkout. Zero-priced lines are allowed in a positive-total order. They [conflict with the archive format](electronic-duplicates.md#zero-priced-lines-conflict-with-annex-v), which must be settled before real sales. Do not invent a fiscal classification for samples. Validate captured name and price against the current catalog on submission; stale quotes require review, not silent repricing. Replay uses captured values, not current prices. Quantity cannot go negative; the entire order fails if any line is short.
 
 ## Commands and facts
 

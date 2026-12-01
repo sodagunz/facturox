@@ -1,6 +1,6 @@
 # 09 — Model checkout, payment, inventory and fiscal facts
 
-Status: decisions recorded 2026-12-01, with **one left for the owner: zero-priced lines** (below). Whole-unit quantities and positive order totals are confirmed. See the [event model](../../../docs/checkout-event-model.md) for diagrams, Rust sketches and transaction scenarios. First ticket in the [delivery sequence](README.md).
+Status: design agreed 2026-12-01. Whole-unit quantities and positive order totals are confirmed. See the [event model](../../../docs/checkout-event-model.md) for diagrams, Rust sketches and transaction scenarios. First ticket in the [delivery sequence](../backlog/README.md).
 
 ## Outcome
 
@@ -17,7 +17,7 @@ Agree on business vocabulary, event facts and transaction ownership before expan
 - Preserve one inventory consistency boundary for catalog/quantity checks and order commitment initially. Keep fiscal attempts/documents separate from the ever-growing Inventory value; link by stable order/intent IDs and coordinate initial facts in one SQLite transaction. Do not add all SOAP/print history to every cloned Inventory snapshot.
 - Returns link to original order lines and create explicit compensations. Returning goods and authorizing a credit note are separate facts; refunds are outside the app. Neither a stock adjustment nor deleting an order is a return.
 
-Confirmed: whole units only; reject orders whose checked total is zero. Zero-priced lines in a positive-total order were confirmed earlier, but are open again (below). Cash, Card and MP are the requested methods. No operator payment confirmation is required. Weighted goods are out of scope for now.
+Confirmed: whole units only; reject orders whose checked total is zero. Zero-priced lines are allowed in a positive-total order (decision 6). Cash, Card and MP are the requested methods. No operator payment confirmation is required. Weighted goods are out of scope for now.
 
 ## Decisions (2026-12-01)
 
@@ -27,7 +27,7 @@ Confirmed: whole units only; reject orders whose checked total is zero. Zero-pri
 4. **Restart recovery:** no pre-commit journal. The cashier checks order history, so ticket 10 must make it readable.
 5. **Archive data:** save what the [electronic duplicate](../../../docs/electronic-duplicates.md) needs when the sale and fiscal request are recorded. Never rebuild it from current settings or products.
 
-**Open, owner decision:** should checkout reject zero-priced lines? Annex V does not accept a unit price of zero for a normal sold item. Recommendation: reject them for now. Until this is decided, current code still allows them; **do not start ticket 10's price validation**. See [the conflict](../../../docs/electronic-duplicates.md#zero-priced-lines-conflict-with-annex-v).
+6. **Free items:** zero-priced lines stay allowed in an order with a positive total. How to invoice and archive them is checked later (tickets 13 and 14), because Annex V does not accept a unit price of zero for a normal sold item. **Settle this before real sales.** See [the conflict](../../../docs/electronic-duplicates.md#zero-priced-lines-conflict-with-annex-v).
 
 ## Work
 

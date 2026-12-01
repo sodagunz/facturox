@@ -1,7 +1,7 @@
 use crate::state::{Field, Screen};
 use facturox_core::{
     backend::{Backend, CompanyDetails, OrderPage, Receipt},
-    domain::Inventory,
+    domain::{Inventory, PaymentMethod},
     error::{ExecuteError, SettingsError, StorageError},
 };
 #[derive(Clone)]
@@ -35,6 +35,7 @@ pub enum Message {
     Select(String),
     Add(String),
     Minus(String),
+    SelectPayment(PaymentMethod),
     Discard,
     Checkout,
     Create,

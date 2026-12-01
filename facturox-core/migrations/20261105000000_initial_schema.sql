@@ -28,7 +28,7 @@ BEGIN SELECT RAISE(ABORT, 'inventory_commands is append-only'); END;
 CREATE TRIGGER inventory_commands_no_replace BEFORE INSERT ON inventory_commands
 WHEN EXISTS (SELECT 1 FROM inventory_commands WHERE id = NEW.id)
 BEGIN SELECT RAISE(ABORT, 'inventory_commands is append-only'); END;
--- Rebuildable index of OrderCreated events, for history pages and duplicate IDs.
+-- Rebuildable index of OrderCommitted events, for history pages and duplicate IDs.
 CREATE TABLE orders (
  sequence INTEGER PRIMARY KEY REFERENCES inventory_events(sequence),
  id TEXT NOT NULL UNIQUE

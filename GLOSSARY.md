@@ -15,7 +15,7 @@ _Avoid_: Stock, stock balance
 The shop-wide collection of products and their ProductQuantities. It decides whether an order can be committed; committed orders are kept as history.
 
 **Order**:
-A collection of product lines with one captured unit price and a positive whole-unit quantity per product. In the planned checkout workflow, a committed order has a positive total and cannot make any ProductQuantity negative.
+A collection of product lines with one captured unit price and a positive whole-unit quantity per product. A committed order has one payment method and a positive total and cannot make any ProductQuantity negative.
 
 **Draft order**:
 An order being edited before commitment, with no effect on ProductQuantity. Discarding it does not reverse a committed order.

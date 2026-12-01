@@ -13,7 +13,7 @@ Status: proposed. Depends on [11](11-durable-recovery-and-fiscal-intent.md). Rea
 
 - Partial, full, repeated and concurrent returns cannot exceed sold quantities or original line value. Duplicate requests are harmless; changed payloads under an existing ID fail.
 - Failed return commit leaves no partial stock/return facts. Restart recovery retains IDs and unresolved work.
-- Catalog price/name changes do not affect original return values. Test zero-priced lines if the 09 decision allows them, checked overflow and mixed resaleable/damaged returns.
+- Catalog price/name changes do not affect original return values. Test zero-priced lines, checked overflow and mixed resaleable/damaged returns.
 - Pending, rejected, uncertain and authorized original fiscal outcomes each have an explicit permitted next action; no unauthorized record appears as a credit note.
 - Replay and projection rebuild reproduce order and return balances without network or printer side effects. Export links permit an accountant to follow sale → return → fiscal correction.
 

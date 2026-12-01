@@ -24,6 +24,7 @@ pub enum CommandError {
     InvalidBarcode,
     DuplicateProduct,
     ZeroDelta,
+    InvalidReason,
     UnknownProduct,
     QuantityOutOfRange,
     InvalidOrderId,
@@ -32,6 +33,7 @@ pub enum CommandError {
     StaleName,
     StalePrice,
     InsufficientQuantity,
+    NonPositiveTotal,
     AmountOverflow,
 }
 impl fmt::Display for CommandError {
@@ -48,6 +50,9 @@ impl fmt::Display for CommandError {
             }
             Self::DuplicateProduct => "Duplicate name or barcode",
             Self::ZeroDelta => "Delta must be nonzero",
+            Self::InvalidReason => {
+                "Reason must be trimmed, contain 1–200 characters, and have no control characters"
+            }
             Self::UnknownProduct => "Unknown product",
             Self::QuantityOutOfRange => "Quantity overflow or insufficient quantity",
             Self::InvalidOrderId => "Invalid order id",
@@ -56,6 +61,7 @@ impl fmt::Display for CommandError {
             Self::StaleName => "Captured name does not match catalog",
             Self::StalePrice => "Captured quote does not match catalog",
             Self::InsufficientQuantity => "Insufficient quantity or nonpositive line",
+            Self::NonPositiveTotal => "Order total must be greater than zero",
             Self::AmountOverflow => "Order amount overflow",
         })
     }
@@ -115,10 +121,20 @@ pub struct OrderLine {
     pub unit_price: i64,
     pub quantity: i64,
 }
+/// How the customer pays. A label on the order, not proof that funds moved.
+/// There is deliberately no default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentMethod {
+    Cash,
+    Card,
+    /// Mercado Pago.
+    Mp,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
     pub id: String,
     pub lines: Vec<OrderLine>,
+    pub payment_method: PaymentMethod,
     /// Backend-recorded Unix epoch milliseconds; replay never reads a clock.
     pub created_at: i64,
 }
@@ -133,9 +149,10 @@ pub enum Command {
         delta: i64,
         reason: Option<String>,
     },
-    CreateOrder {
+    CommitOrder {
         id: String,
         lines: Vec<OrderLine>,
+        payment_method: PaymentMethod,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,7 +163,7 @@ pub enum Event {
         delta: i64,
         reason: Option<String>,
     },
-    OrderCreated(Order),
+    OrderCommitted(Order),
 }
 /// Ordered historical fact and its application-assigned recording context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +187,12 @@ pub struct Inventory {
 }
 fn require<E>(ok: bool, error: E) -> Result<(), E> {
     if ok { Ok(()) } else { Err(error) }
+}
+fn is_clean_text(value: &str, max_chars: usize) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= max_chars
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
 }
 fn order_total(lines: &[OrderLine]) -> Result<i64, AmountOverflow> {
     lines.iter().try_fold(0_i64, |total, line| {
@@ -202,10 +225,7 @@ impl Command {
                     CommandError::InvalidProductId,
                 )?;
                 require(
-                    !product.name.is_empty()
-                        && product.name.chars().count() <= 200
-                        && product.name.trim() == product.name
-                        && !product.name.chars().any(char::is_control),
+                    is_clean_text(&product.name, 200),
                     CommandError::InvalidProductName,
                 )?;
                 require(
@@ -213,12 +233,10 @@ impl Command {
                     CommandError::NegativePriceOrQuantity,
                 )?;
                 require(
-                    product.barcode.as_ref().is_none_or(|b| {
-                        !b.is_empty()
-                            && b.chars().count() <= 100
-                            && b.trim() == b
-                            && !b.chars().any(char::is_control)
-                    }),
+                    product
+                        .barcode
+                        .as_ref()
+                        .is_none_or(|b| is_clean_text(b, 100)),
                     CommandError::InvalidBarcode,
                 )?;
                 require(
@@ -230,9 +248,17 @@ impl Command {
                 )?;
             }
             Self::AdjustProductQuantity {
-                product_id, delta, ..
+                product_id,
+                delta,
+                reason,
             } => {
                 require(*delta != 0, CommandError::ZeroDelta)?;
+                require(
+                    reason
+                        .as_ref()
+                        .is_none_or(|reason| is_clean_text(reason, 200)),
+                    CommandError::InvalidReason,
+                )?;
                 let quantity = inventory
                     .quantities
                     .get(product_id)
@@ -242,7 +268,7 @@ impl Command {
                     CommandError::QuantityOutOfRange,
                 )?;
             }
-            Self::CreateOrder { id, lines } => {
+            Self::CommitOrder { id, lines, .. } => {
                 require(!id.trim().is_empty(), CommandError::InvalidOrderId)?;
                 require(!lines.is_empty(), CommandError::EmptyOrder)?;
                 let mut seen = BTreeSet::new();
@@ -263,7 +289,7 @@ impl Command {
                         CommandError::InsufficientQuantity,
                     )?;
                 }
-                order_total(lines)?;
+                require(order_total(lines)? > 0, CommandError::NonPositiveTotal)?;
             }
         }
         Ok(())
@@ -319,9 +345,14 @@ impl Inventory {
                     reason: reason.clone(),
                 }]
             }
-            Command::CreateOrder { id, lines } => vec![Event::OrderCreated(Order {
+            Command::CommitOrder {
+                id,
+                lines,
+                payment_method,
+            } => vec![Event::OrderCommitted(Order {
                 id: id.clone(),
                 lines: lines.clone(),
+                payment_method: *payment_method,
                 created_at: occurred_at,
             })],
         })
@@ -358,7 +389,7 @@ impl Inventory {
                     EventError::InvalidQuantity,
                 )?;
             }
-            Event::OrderCreated(order) => {
+            Event::OrderCommitted(order) => {
                 require(
                     !order.id.is_empty() && !order.lines.is_empty() && order.created_at >= 0,
                     EventError::InvalidOrder,
@@ -411,7 +442,7 @@ impl Inventory {
                     .ok_or(EventError::UnknownProduct)?;
                 *q = q.checked_add(*delta).ok_or(EventError::InvalidQuantity)?;
             }
-            Event::OrderCreated(order) => {
+            Event::OrderCommitted(order) => {
                 for line in &order.lines {
                     let q = self
                         .quantities

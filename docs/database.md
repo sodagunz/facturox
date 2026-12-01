@@ -4,13 +4,13 @@ SQLite persistence is private to `facturox-core`. The application opens one back
 
 ## Inventory events and transactions
 
-The authoritative `inventory_events` table is one contiguous Inventory event sequence. Each row records its `sequence`, command identifier, recording timestamp and JSONB payload. `sequence` is an event position, not a schema version. Gaps, unknown event types, unknown or missing payload fields and invalid payloads fail closed. No schema-version fields are stored. The private `stored` module owns the JSON format separately from domain types; its saved examples are tests of that format. Nullable keys must be present.
+The authoritative `inventory_events` table is one contiguous Inventory event sequence. Each row records its `sequence`, command identifier, recording timestamp and JSONB payload. `sequence` is an event position, not a schema version. Gaps, unknown event types, unknown or missing payload fields and invalid payloads fail closed. No schema-version fields are stored. The private `stored` module owns the JSON format separately from domain types; its saved examples are tests of that format. Nullable keys must be present. Every order must have a payment method of `Cash`, `Card` or `Mp`; a missing or unknown one fails, with no default.
 
 `BEGIN IMMEDIATE` covers the event-head check, authoritative domain decision, event append, order index and command record. The backend stages changes in memory and publishes them only after commit succeeds. It replays when opening the database or detecting another writer's event position; normal commands use the committed in-memory aggregate, which holds products and quantities but no past orders. An order's timestamp is captured once by the backend and replayed as data, not recomputed.
 
-Product creation and its optional opening ProductQuantity adjustment form one atomic event batch. `OrderCreated` records its line snapshots and directly deducts those quantities; there is no separate deduction event. Products and quantities have no table: they come only from events. Company details and appearance are stored separately from Inventory events.
+Product creation and its optional opening ProductQuantity adjustment form one atomic event batch. `OrderCommitted` records its line snapshots and payment method, and directly deducts those quantities; there is no separate deduction event. Products and quantities have no table: they come only from events. Company details and appearance are stored separately from Inventory events.
 
-`orders` is a rebuildable index (`sequence`, `id`) of `OrderCreated` events, not a second copy of them. It serves history pages of 50 orders in commit order, newest first, and duplicate order ID checks. Opening the app checks it against the log. If only the index is wrong, the app rebuilds it in one transaction after the whole log passes its checks, and tells the operator. `Backend::rebuild_projections` does the same explicitly. A running backend that reloads after another writer fails instead of repairing. Every expected write must affect exactly one row, or the transaction rolls back.
+`orders` is a rebuildable index (`sequence`, `id`) of `OrderCommitted` events, not a second copy of them. It serves history pages of 50 orders in commit order, newest first, and duplicate order ID checks. Opening the app checks it against the log. If only the index is wrong, the app rebuilds it in one transaction after the whole log passes its checks, and tells the operator. `Backend::rebuild_projections` does the same explicitly. A running backend that reloads after another writer fails instead of repairing. Every expected write must affect exactly one row, or the transaction rolls back.
 
 Exact retries decode the recorded command strictly and compare its value, not its JSON text. The receipt is read back from the recorded event range (`first_sequence` to `last_sequence`) rather than stored. `ExecuteError` states what is known:
 
@@ -35,7 +35,7 @@ SELECT sequence, operation_id, json(payload)
 FROM inventory_events
 ORDER BY sequence;
 
-SELECT o.id, json_extract(e.payload, '$.OrderCreated.lines')
+SELECT o.id, json_extract(e.payload, '$.OrderCommitted.lines')
 FROM orders o JOIN inventory_events e USING (sequence);
 ```
 
@@ -49,7 +49,7 @@ SQL JSON functions accept the JSONB payload directly; `json(payload)` is useful 
 - macOS: `~/Library/Application Support/facturox/db.sqlite`.
 - Windows: `%APPDATA%\facturox\data\db.sqlite`.
 
-The initial migration was rewritten during development, most recently for `sequence`, command event ranges and the order index. Previous schemas are intentionally incompatible; there is no automatic deletion or conversion. Before resetting any development database, stop every process that has it open and handle its `-wal` and `-shm` sidecars together. Preserve a verified backup if any data matters. **Never use this reset workflow on real transactions**; design and verify a migration or export instead.
+The initial migration was rewritten during development, most recently for `OrderCommitted` and its required payment method. Previous schemas are intentionally incompatible; there is no automatic deletion or conversion. Before resetting any development database, stop every process that has it open and handle its `-wal` and `-shm` sidecars together. Preserve a verified backup if any data matters. **Never use this reset workflow on real transactions**; design and verify a migration or export instead.
 
 Draft orders and pending frontend requests are memory-only. After a crash or restart, inspect order history before re-entering an operation whose result was uncertain.
 

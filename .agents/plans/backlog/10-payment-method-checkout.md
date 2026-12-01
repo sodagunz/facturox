@@ -1,6 +1,6 @@
 # 10 — Choose Cash, Card or MP at checkout
 
-Status: proposed. Depends on [09](09-domain-and-event-model.md). **Make its zero-price decision before starting this ticket's price validation.**
+Status: implemented on `feat-payment-method`, awaiting review and CI. Checked by hand on Linux on 2026-12-01 (X11 virtual display, software rendering, temporary database): Tab order, F8 and mouse selection, rejection of a free-only order with the draft and method kept, a mixed paid/free checkout, stock, history, and history after force-quitting and reopening. Not checked by hand: F6/F7, Wayland, "Load older orders", a locked app, Windows or macOS. Depends on [09](../done/09-domain-and-event-model.md).
 
 ## Scope
 
@@ -22,7 +22,7 @@ One small end-to-end feature: draft selection → validated command → immutabl
 - Missing/unknown method is rejected, including direct backend calls; no partial order, quantity or method metadata remains on rejection.
 - Exact retry returns original method/result; same operation ID with a different method returns `OperationConflict` and keeps the app locked; it is not a rejection. A second order identity cannot reuse an existing committed order identity.
 - UI selection changes create no database tasks. Duplicate-click guards and stale async-result handling remain correct. Uncertain responses preserve the exact method/request; definite failure keeps the draft; success clears it once.
-- Test checked arithmetic, empty orders, insufficient quantity and the confirmed positive-total rule. An all-zero order is rejected without effects; test zero-priced lines according to the 09 decision (currently allowed; rejecting them is recommended). Quantities remain whole units. Fiscal handling is identical for Cash/Card/MP.
+- Test checked arithmetic, empty orders, insufficient quantity and the confirmed positive-total rule. An all-zero order is rejected without effects; a zero-priced line in a positive-total order is allowed. Quantities remain whole units. Fiscal handling is identical for Cash/Card/MP.
 - History shows each sale's local time, items, total and method, including on older pages and while changes are locked. Blank, oversized or control-character adjustment reasons are rejected, including direct backend calls; no reason at all is still allowed.
 - Run workspace tests, formatting, strict Clippy and SQLx metadata checks; manually exercise keyboard selection, error state, success and history on Linux. Cross-platform GUI checks remain a launch gate.
 

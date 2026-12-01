@@ -110,7 +110,7 @@ impl EventRow {
         let event = stored::decode_event(&payload)?;
         if self.occurred_at < 0
             || self.operation_id.trim().is_empty()
-            || matches!(&event, Event::OrderCreated(order) if order.created_at != self.occurred_at)
+            || matches!(&event, Event::OrderCommitted(order) if order.created_at != self.occurred_at)
         {
             return Err(corrupt("Invalid event recording metadata"));
         }
@@ -187,7 +187,7 @@ async fn load_log(connection: &mut SqliteConnection) -> Result<Log, StorageError
         if inventory.sequence() != envelope.sequence {
             return Err(corrupt("Noncontiguous event sequence"));
         }
-        if let Event::OrderCreated(order) = envelope.event {
+        if let Event::OrderCommitted(order) = envelope.event {
             orders.push(OrderIndexRow {
                 sequence: envelope.sequence,
                 id: order.id,
@@ -296,7 +296,7 @@ async fn append(
         .await?
         .rows_affected();
         require_one_row(changed, "event")?;
-        if let Event::OrderCreated(order) = &event {
+        if let Event::OrderCommitted(order) = &event {
             index_order(&mut *connection, sequence, &order.id).await?;
         }
         events.push(EventEnvelope {
@@ -362,7 +362,7 @@ async fn prepare(
     } else {
         cached.clone()
     };
-    if let Command::CreateOrder { id, .. } = &request.command
+    if let Command::CommitOrder { id, .. } = &request.command
         && sqlx::query_scalar!(
             "SELECT EXISTS(SELECT 1 FROM orders WHERE id=?) AS \"found!: bool\"",
             id
@@ -524,7 +524,7 @@ impl Backend {
         let mut orders = Vec::with_capacity(rows.len().min(ORDER_PAGE_SIZE));
         for row in rows.into_iter().take(ORDER_PAGE_SIZE) {
             let envelope = row.decode()?;
-            let Event::OrderCreated(order) = envelope.event else {
+            let Event::OrderCommitted(order) = envelope.event else {
                 return Err(corrupt("The order index points to another event type"));
             };
             orders.push(RecordedOrder {

@@ -12,15 +12,16 @@ use self::{
     alert::alert,
     button::{Variant, action, control, selected},
     card::{card, inset},
-    format::money,
+    format::{money, order_summary, payment_label},
     input::input,
     page::page,
     product_matches::product_matches,
     typography::{heading, muted},
 };
 use crate::{
+    PAYMENT_METHODS,
     messages::Message,
-    product_search,
+    payment_key, product_search,
     state::{App, Field, Screen},
     update::total,
 };
@@ -181,6 +182,7 @@ impl App {
                 ))
                 .size(22),
             )
+            .push(self.payment_picker())
             .push(
                 row![
                     control(
@@ -192,7 +194,9 @@ impl App {
                     action(
                         "Record local checkout",
                         Message::Checkout,
-                        enabled && !self.draft.lines.is_empty()
+                        enabled
+                            && !self.draft.lines.is_empty()
+                            && self.draft.payment_method.is_some()
                     )
                 ]
                 .spacing(8)
@@ -208,19 +212,54 @@ impl App {
         };
         column![panes, self.history()].spacing(18).into()
     }
+    fn payment_picker(&self) -> Element<'_, Message> {
+        let has_lines = !self.draft.lines.is_empty();
+        let mut choices = row![].spacing(6);
+        for method in PAYMENT_METHODS {
+            let chosen = self.draft.payment_method == Some(method);
+            choices = choices.push(control(
+                format!(
+                    "{}{} ({})",
+                    if chosen { "✓ " } else { "" },
+                    payment_label(method),
+                    payment_key(method).1
+                ),
+                Message::SelectPayment(method),
+                self.editable() && has_lines,
+                if chosen {
+                    Variant::Primary
+                } else {
+                    Variant::Secondary
+                },
+            ));
+        }
+        let mut picker = column![text("Payment method").size(13), choices.wrap()].spacing(7);
+        if has_lines && self.draft.payment_method.is_none() {
+            picker = picker.push(muted("Choose a payment method to record checkout."));
+        }
+        picker.into()
+    }
     fn history(&self) -> Element<'_, Message> {
         let mut history = column![heading("Order history")].spacing(12);
         if self.history.orders.is_empty() {
             history = history.push(muted("Recorded local orders will appear here."));
         }
+        let zone = jiff::tz::TimeZone::system();
         for recorded in &self.history.orders {
             let order = &recorded.order;
-            history = history.push(inset(text(format!(
-                "{} · {} · Unix ms {} · Pending fiscal issuance",
-                order.id,
-                order.total().map_or_else(|error| error.to_string(), money),
-                order.created_at
-            ))));
+            let mut details = column![text(order_summary(order, &zone))].spacing(4);
+            for line in &order.lines {
+                details = details.push(text(format!(
+                    "{} · {} × {}",
+                    line.name,
+                    line.quantity,
+                    money(line.unit_price)
+                )));
+            }
+            history = history.push(inset(details.push(muted(format!(
+                "Pending fiscal issuance — not an authorized invoice · Order {}",
+                order.id
+            )))));
         }
         if !self.history_error.is_empty() {
             history = history.push(text(&self.history_error));
