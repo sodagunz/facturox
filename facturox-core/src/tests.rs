@@ -1300,12 +1300,98 @@ async fn competing_returns_cannot_replenish_the_same_unit() {
         CommandError::ExceedsReturnable,
     )));
     assert!(first.is_ok() && second == rejected || second.is_ok() && first == rejected);
+    let winner = if first.is_ok() { "first" } else { "second" };
+    let mut conflicting = return_request(winner);
+    if let Command::RecordReturn { reason, .. } = &mut conflicting.command {
+        *reason = "Different reason for the same operation".into();
+    }
+    assert_eq!(
+        a.execute(conflicting).await,
+        Err(ExecuteError::OperationConflict)
+    );
     let page = a.order_history(None).await.expect("read recorded sale");
     let sale = page.orders.first().expect("committed sale in history");
     assert_eq!(sale.returns.len(), 1);
     assert_eq!(sale.returnable("p"), 0);
     assert_eq!(
         a.snapshot().await.expect("read stock").quantity("p"),
+        Some(3)
+    );
+}
+
+#[tokio::test]
+async fn return_rolls_back_if_correction_cannot_be_recorded() {
+    use crate::domain::ReturnLine;
+
+    let dir = tempfile::tempdir().expect("temporary database directory");
+    let path = dir.path().join("returns.sqlite");
+    let backend = Backend::open(&path).await.expect("open database");
+    backend
+        .execute(request("create", create()))
+        .await
+        .expect("stock product");
+    backend
+        .execute(request("sale", order()))
+        .await
+        .expect("sell one unit");
+    let history = backend
+        .order_history(None)
+        .await
+        .expect("read original sale");
+    let returned = request(
+        "return-op",
+        Command::RecordReturn {
+            id: "return-1".into(),
+            order_id: "order".into(),
+            lines: vec![ReturnLine {
+                product_id: "p".into(),
+                resaleable: 1,
+                damaged: 0,
+            }],
+            reason: "Returned unopened".into(),
+        },
+    );
+    run_sql(&backend, "CREATE TRIGGER reject_correction BEFORE INSERT ON fiscal_events BEGIN SELECT RAISE(ABORT, 'injected correction failure'); END;")
+        .await.expect("install correction write failure");
+    assert!(backend.execute(returned.clone()).await.is_err());
+    assert_eq!(
+        backend
+            .snapshot()
+            .await
+            .expect("read stock after rollback")
+            .quantity("p"),
+        Some(2)
+    );
+    drop(backend);
+    let reopened = Backend::open(&path).await.expect("reopen after rollback");
+    assert_eq!(
+        reopened
+            .order_history(None)
+            .await
+            .expect("read durable history"),
+        history
+    );
+    assert_eq!(
+        reopened
+            .snapshot()
+            .await
+            .expect("read durable stock")
+            .quantity("p"),
+        Some(2)
+    );
+    run_sql(&reopened, "DROP TRIGGER reject_correction;")
+        .await
+        .expect("restore correction writes");
+    reopened
+        .execute(returned)
+        .await
+        .expect("retry rolled-back return");
+    assert_eq!(
+        reopened
+            .snapshot()
+            .await
+            .expect("read replenished stock")
+            .quantity("p"),
         Some(3)
     );
 }
