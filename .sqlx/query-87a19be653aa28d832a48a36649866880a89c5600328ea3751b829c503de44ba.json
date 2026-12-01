@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT command, first_sequence, last_sequence FROM inventory_commands WHERE id=?",
+  "describe": {
+    "columns": [
+      {
+        "name": "command",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "inventory_commands",
+            "name": "command"
+          }
+        }
+      },
+      {
+        "name": "first_sequence",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inventory_commands",
+            "name": "first_sequence"
+          }
+        }
+      },
+      {
+        "name": "last_sequence",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inventory_commands",
+            "name": "last_sequence"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "87a19be653aa28d832a48a36649866880a89c5600328ea3751b829c503de44ba"
+}

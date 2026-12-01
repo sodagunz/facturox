@@ -1,0 +1,57 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT sequence, CASE WHEN json_valid(payload, 8) THEN json(payload) END AS \"payload?: String\", occurred_at, operation_id FROM inventory_events ORDER BY sequence",
+  "describe": {
+    "columns": [
+      {
+        "name": "sequence",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inventory_events",
+            "name": "sequence"
+          }
+        }
+      },
+      {
+        "name": "payload?: String",
+        "ordinal": 1,
+        "type_info": "Null",
+        "origin": "Expression"
+      },
+      {
+        "name": "occurred_at",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "inventory_events",
+            "name": "occurred_at"
+          }
+        }
+      },
+      {
+        "name": "operation_id",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "inventory_events",
+            "name": "operation_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "efef04d9129775abf5464064b019fa63b87a467cffe63eab6a51e7809c6f8676"
+}

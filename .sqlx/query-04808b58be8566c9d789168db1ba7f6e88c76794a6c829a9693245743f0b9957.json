@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT typeof(payload) AS \"storage!: String\", json_valid(payload,8) AS \"valid!: i64\", json_extract(payload,'$.ProductCreated.name') AS \"name: String\" FROM inventory_events ORDER BY \"order\"",
+  "query": "SELECT typeof(payload) AS \"storage!: String\", json_valid(payload,8) AS \"valid!: i64\", json_extract(payload,'$.ProductCreated.name') AS \"name: String\" FROM inventory_events ORDER BY sequence",
   "describe": {
     "columns": [
       {
@@ -31,5 +31,5 @@
       null
     ]
   },
-  "hash": "b1eedd603dc458bb6a004e537f0e052d5c13366977f700d9b0a392bd4fb305ed"
+  "hash": "04808b58be8566c9d789168db1ba7f6e88c76794a6c829a9693245743f0b9957"
 }

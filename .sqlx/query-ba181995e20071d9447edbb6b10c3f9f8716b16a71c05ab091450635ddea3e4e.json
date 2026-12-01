@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE inventory_events SET sequence=3 WHERE sequence=2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": []
+  },
+  "hash": "ba181995e20071d9447edbb6b10c3f9f8716b16a71c05ab091450635ddea3e4e"
+}

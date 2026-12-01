@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE inventory_events SET sequence=2, payload=jsonb(?) WHERE sequence IN (2,3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "7ed4138f5cba99bddf65484d15a29ac2eb0372508ac07113bff04c746cf0701a"
+}

@@ -3,10 +3,26 @@
     reason = "Test failures should identify the failing assertion or setup operation."
 )]
 use crate::{
-    backend::{Backend, Error, Request},
-    domain::{Command, Event, Inventory, Order, OrderLine, Product},
+    backend::{Backend, Request},
+    domain::{Command, CommandError, Event, Inventory, Order, OrderLine, Product},
+    error::{ExecuteError, Rejection, SettingsError, StorageError},
 };
-use sqlx::Connection;
+use sqlx::{Connection, SqliteConnection};
+/// Remove the append-only guards so a test can damage recorded history.
+async fn allow_history_edits(connection: &mut SqliteConnection) {
+    sqlx::raw_sql(
+        "DROP TRIGGER inventory_events_no_update; DROP TRIGGER inventory_events_no_delete; DROP TRIGGER inventory_events_append; DROP TRIGGER inventory_commands_no_update; DROP TRIGGER inventory_commands_no_delete;",
+    )
+    .execute(connection)
+    .await
+    .unwrap();
+}
+async fn run_sql(backend: &Backend, sql: &'static str) -> Result<(), sqlx::Error> {
+    sqlx::raw_sql(sql)
+        .execute(&mut backend.state.lock().await.connection)
+        .await
+        .map(|_| ())
+}
 fn product() -> Product {
     Product {
         id: "p".into(),
@@ -46,7 +62,7 @@ fn domain_batches_replay_and_invalid_commands_are_pure() {
     for event in batch {
         inventory.apply(&event).unwrap();
     }
-    assert_eq!(inventory.order, 2);
+    assert_eq!(inventory.sequence(), 2);
     let before = inventory.clone();
     for delta in [0, -4, i64::MAX, i64::MIN] {
         assert!(
@@ -74,8 +90,7 @@ fn domain_batches_replay_and_invalid_commands_are_pure() {
     for e in events {
         inventory.apply(&e).unwrap();
     }
-    assert_eq!(inventory.quantities.get("p").map(|q| q.quantity), Some(2));
-    assert_eq!(inventory.orders.get("order").unwrap().total().unwrap(), 100);
+    assert_eq!(inventory.quantity("p"), Some(2));
     let mut replay = Inventory::default();
     for event in before
         .decide(
@@ -183,39 +198,33 @@ async fn durable_exact_retry_reopen_dedup_and_rebuild() {
     let conflicting = request("create", order());
     assert!(matches!(
         backend.execute(conflicting).await,
-        Err(Error::Rejected(_))
+        Err(ExecuteError::OperationConflict)
     ));
 
     backend.execute(request("order", order())).await.unwrap();
     backend.set_dark_theme(true).await.unwrap();
     let before = backend.snapshot().await.unwrap();
-    {
-        let mut c = tokio::sync::MutexGuard::map(backend.state.lock().await, |s| &mut s.connection);
-        sqlx::raw_sql("DELETE FROM products; DELETE FROM orders;")
-            .execute(&mut *c)
-            .await
-            .unwrap();
-    }
+    let history = backend.order_history(None).await.unwrap();
+    assert_eq!(history.orders.len(), 1);
+    run_sql(&backend, "DELETE FROM orders").await.unwrap();
     backend.rebuild_projections().await.unwrap();
     backend.rebuild_projections().await.unwrap();
     assert_eq!(backend.snapshot().await.unwrap(), before);
+    assert_eq!(backend.order_history(None).await.unwrap(), history);
     drop(backend);
     let reopened = Backend::open(&path).await.unwrap();
     assert_eq!(reopened.execute(req).await.unwrap(), receipt);
     assert!(reopened.dark_theme().await.unwrap());
+    assert!(!reopened.rebuilt_on_open());
+    assert_eq!(reopened.snapshot().await.unwrap().quantity("p"), Some(2));
     let mut c = tokio::sync::MutexGuard::map(reopened.state.lock().await, |s| &mut s.connection);
-    let quantity = sqlx::query_scalar!("SELECT quantity FROM products WHERE id='p'")
-        .fetch_one(&mut *c)
-        .await
-        .unwrap();
-    assert_eq!(quantity, 2);
     let count = sqlx::query_scalar!("SELECT count(*) FROM orders")
         .fetch_one(&mut *c)
         .await
         .unwrap();
     assert_eq!(count, 1);
     let events = sqlx::query!(
-        "SELECT typeof(payload) AS \"storage!: String\", json_valid(payload,8) AS \"valid!: i64\", json_extract(payload,'$.ProductCreated.name') AS \"name: String\" FROM inventory_events ORDER BY \"order\""
+        "SELECT typeof(payload) AS \"storage!: String\", json_valid(payload,8) AS \"valid!: i64\", json_extract(payload,'$.ProductCreated.name') AS \"name: String\" FROM inventory_events ORDER BY sequence"
     )
     .fetch_all(&mut *c)
     .await
@@ -227,19 +236,6 @@ async fn durable_exact_retry_reopen_dedup_and_rebuild() {
             .all(|row| row.storage == "blob" && row.valid == 1)
     );
     assert_eq!(events.first().unwrap().name.as_deref(), Some("Tea"));
-    let projected = sqlx::query!(
-        "SELECT typeof(payload) AS \"storage!: String\", json_valid(payload,8) AS \"valid!: i64\", json_extract(payload,'$.id') AS \"id!: String\", json(payload) AS \"payload!: String\" FROM orders"
-    )
-    .fetch_one(&mut *c)
-    .await
-    .unwrap();
-    assert_eq!(projected.storage, "blob");
-    assert_eq!(projected.valid, 1);
-    assert_eq!(projected.id, "order");
-    assert_eq!(
-        serde_json::from_str::<Order>(&projected.payload).unwrap(),
-        before.orders["order"]
-    );
 }
 #[tokio::test]
 async fn independent_writers_cannot_oversell() {
@@ -263,19 +259,11 @@ async fn independent_writers_cannot_oversell() {
     }
     let (first, second) = tokio::join!(a.execute(ra), b.execute(rb));
     assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
-    assert!(
-        matches!(&first, Err(Error::Rejected(message)) if message == "Insufficient quantity or nonpositive line")
-            || matches!(&second, Err(Error::Rejected(message)) if message == "Insufficient quantity or nonpositive line")
-    );
-    assert_eq!(
-        a.snapshot()
-            .await
-            .unwrap()
-            .quantities
-            .get("p")
-            .map(|q| q.quantity),
-        Some(0)
-    );
+    let insufficient = Err(ExecuteError::Rejected(Rejection::Command(
+        CommandError::InsufficientQuantity,
+    )));
+    assert!(first == insufficient || second == insufficient);
+    assert_eq!(a.snapshot().await.unwrap().quantity("p"), Some(0));
     assert!(matches!(
         a.execute(request(
             "empty",
@@ -288,60 +276,56 @@ async fn independent_writers_cannot_oversell() {
             }
         ))
         .await,
-        Err(Error::Rejected(_))
+        Err(ExecuteError::Rejected(_))
     ));
 }
 #[tokio::test]
-async fn failed_batch_rolls_back_journal_projection_and_identity() {
+async fn failed_batch_rolls_back_events_index_and_identity() {
     let dir = tempfile::tempdir().unwrap();
     let b = Backend::open(dir.path().join("test.sqlite")).await.unwrap();
-    {
-        let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
-        sqlx::raw_sql("CREATE TRIGGER reject_quantity BEFORE UPDATE ON products BEGIN SELECT RAISE(ABORT,'injected failure'); END;").execute(&mut *c).await.unwrap();
-    }
-    let req = request("create", create());
-    assert!(matches!(
-        b.execute(req.clone()).await,
-        Err(Error::Uncertain(_))
-    ));
-    assert_eq!(b.snapshot().await.unwrap(), Inventory::default());
-    {
-        let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
-        let count = sqlx::query_scalar!("SELECT count(*) FROM inventory_commands")
-            .fetch_one(&mut *c)
+    // IGNORE reports success with zero rows, which must not pass as a write.
+    for (action, target) in [
+        ("ABORT,'injected failure'", "inventory_commands"),
+        ("IGNORE", "inventory_commands"),
+        ("IGNORE", "inventory_events"),
+        ("ABORT,'injected failure'", "orders"),
+        ("IGNORE", "orders"),
+    ] {
+        let (id, command) = if target == "orders" {
+            // Committed on the first pass and read back as a retry on the second.
+            b.execute(request("create", create())).await.unwrap();
+            ("order", order())
+        } else {
+            ("create", create())
+        };
+        let before = b.snapshot().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER inject BEFORE INSERT ON {target} BEGIN SELECT RAISE({action}); END;"
+        )))
+        .execute(&mut b.state.lock().await.connection)
+        .await
+        .unwrap();
+        assert!(matches!(
+            b.execute(request(id, command)).await,
+            Err(ExecuteError::NotCommitted(StorageError::Corrupt(_)))
+        ));
+        run_sql(&b, "DROP TRIGGER inject").await.unwrap();
+        assert_eq!(b.snapshot().await.unwrap(), before);
+        assert_eq!(b.order_history(None).await.unwrap().orders, []);
+        let mut state = b.state.lock().await;
+        let events = sqlx::query_scalar!("SELECT count(*) FROM inventory_events")
+            .fetch_one(&mut state.connection)
             .await
             .unwrap();
-        assert_eq!(count, 0);
-        sqlx::raw_sql("DROP TRIGGER reject_quantity")
-            .execute(&mut *c)
+        assert_eq!(events, before.sequence());
+        let commands = sqlx::query_scalar!("SELECT count(*) FROM inventory_commands")
+            .fetch_one(&mut state.connection)
             .await
             .unwrap();
+        assert_eq!(commands, i64::from(before.sequence() > 0));
     }
-    assert_eq!(b.execute(req).await.unwrap().order, 2);
-    let before = b.snapshot().await.unwrap();
-    {
-        let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
-        sqlx::raw_sql("CREATE TRIGGER reject_order BEFORE INSERT ON orders BEGIN SELECT RAISE(ABORT,'injected failure'); END;").execute(&mut *c).await.unwrap();
-    }
-    let order_request = request("order", order());
-    assert!(matches!(
-        b.execute(order_request.clone()).await,
-        Err(Error::Uncertain(_))
-    ));
-    assert_eq!(b.snapshot().await.unwrap(), before);
-    {
-        let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
-        let quantity = sqlx::query_scalar!("SELECT quantity FROM products WHERE id='p'")
-            .fetch_one(&mut *c)
-            .await
-            .unwrap();
-        assert_eq!(quantity, 3);
-        sqlx::raw_sql("DROP TRIGGER reject_order")
-            .execute(&mut *c)
-            .await
-            .unwrap();
-    }
-    assert_eq!(b.execute(order_request).await.unwrap().order, 3);
+    let receipt = b.execute(request("order", order())).await.unwrap();
+    assert_eq!(receipt.sequence, 3);
 }
 #[tokio::test]
 async fn gaps_corrupt_and_unknown_payloads_fail_closed() {
@@ -351,7 +335,8 @@ async fn gaps_corrupt_and_unknown_payloads_fail_closed() {
     b.execute(request("create", create())).await.unwrap();
     {
         let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
-        sqlx::query!("UPDATE inventory_events SET \"order\"=3 WHERE \"order\"=2")
+        allow_history_edits(&mut c).await;
+        sqlx::query!("UPDATE inventory_events SET sequence=3 WHERE sequence=2")
             .execute(&mut *c)
             .await
             .unwrap();
@@ -363,7 +348,7 @@ async fn gaps_corrupt_and_unknown_payloads_fail_closed() {
         let mut state = b.state.lock().await;
         let corrupt: &[u8] = b"not JSONB";
         sqlx::query!(
-            "UPDATE inventory_events SET \"order\"=2, payload=? WHERE \"order\"=3",
+            "UPDATE inventory_events SET sequence=2, payload=? WHERE sequence=3",
             corrupt
         )
         .execute(&mut state.connection)
@@ -376,7 +361,7 @@ async fn gaps_corrupt_and_unknown_payloads_fail_closed() {
         {
             let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
             sqlx::query!(
-                "UPDATE inventory_events SET \"order\"=2, payload=jsonb(?) WHERE \"order\" IN (2,3)",
+                "UPDATE inventory_events SET sequence=2, payload=jsonb(?) WHERE sequence IN (2,3)",
                 payload
             )
             .execute(&mut *c)
@@ -397,6 +382,7 @@ async fn invalid_recording_metadata_fails_closed() {
         b.execute(request("order", order())).await.unwrap();
         {
             let mut state = b.state.lock().await;
+            allow_history_edits(&mut state.connection).await;
             if invalid_operation {
                 let mut tx = state
                     .connection
@@ -407,13 +393,13 @@ async fn invalid_recording_metadata_fails_closed() {
                     .execute(&mut *tx)
                     .await
                     .unwrap();
-                sqlx::query!("UPDATE inventory_events SET operation_id=' ' WHERE \"order\"=3")
+                sqlx::query!("UPDATE inventory_events SET operation_id=' ' WHERE sequence=3")
                     .execute(&mut *tx)
                     .await
                     .unwrap();
                 tx.commit().await.unwrap();
             } else {
-                sqlx::query!("UPDATE inventory_events SET occurred_at=0 WHERE \"order\"=3")
+                sqlx::query!("UPDATE inventory_events SET occurred_at=0 WHERE sequence=3")
                     .execute(&mut state.connection)
                     .await
                     .unwrap();
@@ -443,21 +429,27 @@ fn historical_order_replay_does_not_revalidate_current_catalog_quotes() {
         inventory.apply(&event).unwrap();
     }
     let events = inventory.decide(&order(), 1234).unwrap();
-    // Model a future catalog edit without introducing that feature here.
-    let current = inventory.products.get_mut("p").unwrap();
-    current.price = 999;
-    current.name = "Renamed tea".into();
-    assert!(inventory.decide(&order(), 0).is_err());
-    let mut replay = inventory.clone();
-    for event in &events {
-        inventory.apply(event).unwrap();
-        replay.apply(event).unwrap();
-    }
-    assert_eq!(inventory, replay);
-    let historical = inventory.orders.get("order").unwrap();
+    let [Event::OrderCreated(historical)] = events.as_slice() else {
+        panic!("expected one order event");
+    };
     assert_eq!(historical.created_at, 1234);
-    assert_eq!(historical.lines.first().unwrap().unit_price, 100);
-    assert_eq!(historical.lines.first().unwrap().name, "Tea");
+    // Model a future catalog edit without introducing that feature here.
+    let mut edited = product();
+    edited.price = 999;
+    edited.name = "Renamed tea".into();
+    let mut inventory = Inventory::default();
+    let recreate = Command::CreateProduct {
+        product: edited,
+        opening_quantity: 3,
+    };
+    for event in inventory.decide(&recreate, 0).unwrap() {
+        inventory.apply(&event).unwrap();
+    }
+    assert!(inventory.decide(&order(), 0).is_err());
+    inventory
+        .apply(&Event::OrderCreated(historical.clone()))
+        .unwrap();
+    assert_eq!(inventory.quantity("p"), Some(2));
     let before = inventory.clone();
     let mut invalid = historical.clone();
     invalid.id = "bad".into();
@@ -474,12 +466,12 @@ async fn cached_commands_and_snapshot_reconcile_external_commits() {
     let b = Backend::open(&path).await.unwrap();
     a.execute(request("create", create())).await.unwrap();
     assert_eq!(a.state.lock().await.reloads, 0);
-    assert_eq!(a.snapshot().await.unwrap().order, 2);
+    assert_eq!(a.snapshot().await.unwrap().sequence(), 2);
     assert_eq!(a.state.lock().await.reloads, 0);
     b.execute(request("order", order())).await.unwrap();
     assert_eq!(b.state.lock().await.reloads, 1);
-    assert_eq!(a.state.lock().await.inventory.order, 2);
-    assert_eq!(a.snapshot().await.unwrap().order, 3);
+    assert_eq!(a.state.lock().await.inventory.sequence(), 2);
+    assert_eq!(a.snapshot().await.unwrap().sequence(), 3);
     assert_eq!(a.state.lock().await.reloads, 1);
     assert_eq!(a.snapshot().await.unwrap(), b.snapshot().await.unwrap());
     assert_eq!(a.state.lock().await.reloads, 1);
@@ -495,17 +487,17 @@ async fn cached_commands_and_snapshot_reconcile_external_commits() {
         .await
         .unwrap();
     assert_eq!(b.state.lock().await.reloads, 1);
-    assert_eq!(a.state.lock().await.inventory.order, 3);
+    assert_eq!(a.state.lock().await.inventory.sequence(), 3);
     let mut command = order();
     if let Command::CreateOrder { id, .. } = &mut command {
         *id = "second".into();
     }
     let applied = a.execute(request("stale", command)).await.unwrap();
-    assert_eq!(applied.order, receipt.order + 1);
+    assert_eq!(applied.sequence, receipt.sequence + 1);
     assert_eq!(a.state.lock().await.reloads, 2);
-    assert_eq!(a.state.lock().await.inventory.order, applied.order);
+    assert_eq!(a.state.lock().await.inventory.sequence(), applied.sequence);
     assert_eq!(a.snapshot().await.unwrap(), b.snapshot().await.unwrap());
-    assert_eq!(a.snapshot().await.unwrap().quantities["p"].quantity, 2);
+    assert_eq!(a.snapshot().await.unwrap().quantity("p"), Some(2));
 }
 
 #[tokio::test]
@@ -518,12 +510,12 @@ async fn failed_commit_does_not_publish_staged_cache_or_timestamp() {
     {
         let mut state = b.state.lock().await;
         // Violate the deferred linkage FK only at COMMIT, after all writes succeeded.
-        sqlx::raw_sql("CREATE TRIGGER fail_commit AFTER INSERT ON inventory_commands BEGIN UPDATE inventory_events SET operation_id='missing' WHERE operation_id=NEW.id; END;").execute(&mut state.connection).await.unwrap();
+        sqlx::raw_sql("CREATE TRIGGER fail_commit AFTER INSERT ON inventory_commands BEGIN INSERT INTO inventory_events(sequence,payload,occurred_at,operation_id) VALUES(NEW.last_sequence+1,jsonb('{}'),0,'missing'); END;").execute(&mut state.connection).await.unwrap();
     }
     let req = request("order", order());
     assert!(matches!(
         b.execute(req.clone()).await,
-        Err(Error::Uncertain(_))
+        Err(ExecuteError::CommitUnknown(_))
     ));
     assert_eq!(b.state.lock().await.inventory, before);
     assert_eq!(b.snapshot().await.unwrap(), before);
@@ -535,21 +527,14 @@ async fn failed_commit_does_not_publish_staged_cache_or_timestamp() {
             .unwrap();
     }
     let receipt = b.execute(req.clone()).await.unwrap();
-    assert_eq!(receipt.envelopes.len(), 1);
-    let envelope = receipt.envelopes.first().unwrap();
+    assert_eq!(receipt.events.len(), 1);
+    let envelope = receipt.events.first().unwrap();
     assert_eq!(envelope.operation_id, "order");
     assert!(envelope.occurred_at > 0);
-    assert_eq!(envelope.order, 3);
-    assert_eq!(
-        b.snapshot()
-            .await
-            .unwrap()
-            .orders
-            .get("order")
-            .unwrap()
-            .created_at,
-        envelope.occurred_at
-    );
+    assert_eq!(envelope.sequence, 3);
+    let history = b.order_history(None).await.unwrap();
+    let recorded = history.orders.first().unwrap();
+    assert_eq!(recorded.order.created_at, envelope.occurred_at);
     drop(b);
     let reopened = Backend::open(&path).await.unwrap();
     assert_eq!(reopened.execute(req).await.unwrap(), receipt);
@@ -584,14 +569,14 @@ async fn company_details_validate_and_persist_independently() {
         }
         assert!(matches!(
             b.save_company_details(&invalid).await,
-            Err(Error::Rejected(_))
+            Err(SettingsError::InvalidField { .. })
         ));
     }
     let mut invalid = saved.clone();
     invalid.contact = "bad\nline".into();
     assert!(matches!(
         b.save_company_details(&invalid).await,
-        Err(Error::Rejected(_))
+        Err(SettingsError::InvalidField { .. })
     ));
     assert_eq!(b.load_company_details().await.unwrap(), saved);
     {
@@ -634,8 +619,8 @@ fn crash_child() {
         } else {
             let mut c = tokio::sync::MutexGuard::map(b.state.lock().await, |s| &mut s.connection);
             let mut tx = c.begin_with("BEGIN IMMEDIATE").await.unwrap();
-            let payload = serde_json::to_string(&Event::ProductCreated(product())).unwrap();
-            sqlx::query!("INSERT INTO inventory_events(\"order\",payload,occurred_at,operation_id) VALUES(1,jsonb(?),0,'uncommitted')",payload).execute(&mut *tx).await.unwrap();
+            let payload = crate::stored::encode_event(&Event::ProductCreated(product())).unwrap();
+            sqlx::query!("INSERT INTO inventory_events(sequence,payload,occurred_at,operation_id) VALUES(1,jsonb(?),0,'uncommitted')",payload).execute(&mut *tx).await.unwrap();
             std::fs::write(marker, b"ready").unwrap();
             std::future::pending::<()>().await;
         }
@@ -679,11 +664,14 @@ fn abrupt_process_termination_preserves_only_committed_batches() {
         runtime.block_on(async {
             let b = Backend::open(&path).await.unwrap();
             let snapshot = b.snapshot().await.unwrap();
-            assert_eq!(snapshot.order, if committed { 2 } else { 0 });
-            assert_eq!(snapshot.products.len(), usize::from(committed));
+            assert_eq!(snapshot.sequence(), if committed { 2 } else { 0 });
+            assert_eq!(snapshot.products().len(), usize::from(committed));
             if committed {
                 assert_eq!(
-                    b.execute(request("create", create())).await.unwrap().order,
+                    b.execute(request("create", create()))
+                        .await
+                        .unwrap()
+                        .sequence,
                     2
                 );
             }
@@ -692,7 +680,7 @@ fn abrupt_process_termination_preserves_only_committed_batches() {
 }
 
 #[test]
-fn computed_totals_and_current_serialization() {
+fn order_totals_are_computed_and_checked() {
     let mut order = Order {
         id: "o".into(),
         lines: vec![OrderLine {
@@ -707,23 +695,230 @@ fn computed_totals_and_current_serialization() {
     order.lines.first_mut().unwrap().quantity = 3;
     order.lines.first_mut().unwrap().unit_price = 200;
     assert_eq!(order.total().unwrap(), 600);
-    let json = serde_json::to_value(&order).unwrap();
-    assert!(json.get("total").is_none());
-    assert_eq!(serde_json::from_value::<Order>(json).unwrap(), order);
-    let event = Event::OrderCreated(order.clone());
-    let event_json = serde_json::to_value(&event).unwrap();
-    assert!(
-        event_json
-            .get("OrderCreated")
-            .unwrap()
-            .get("total")
-            .is_none()
-    );
-    assert_eq!(serde_json::from_value::<Event>(event_json).unwrap(), event);
     order.lines.first_mut().unwrap().unit_price = i64::MAX;
     assert!(order.total().is_err());
     order.lines.first_mut().unwrap().quantity = 1;
     let line = order.lines.first().unwrap().clone();
     order.lines.push(line);
     assert!(order.total().is_err());
+}
+
+#[tokio::test]
+async fn write_lock_timeout_is_definitely_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("locked.sqlite");
+    let a = Backend::open(&path).await.unwrap();
+    let b = Backend::open(&path).await.unwrap();
+    let mut blocker = a.state.lock().await;
+    let tx = blocker
+        .connection
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .unwrap();
+    sqlx::raw_sql("PRAGMA busy_timeout=20")
+        .execute(&mut b.state.lock().await.connection)
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.execute(request("create", create())).await,
+        Err(ExecuteError::NotCommitted(StorageError::Unavailable(_)))
+    ));
+    tx.rollback().await.unwrap();
+    assert_eq!(b.snapshot().await.unwrap(), Inventory::default());
+    b.execute(request("create", create())).await.unwrap();
+}
+
+#[tokio::test]
+async fn recorded_history_rejects_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Backend::open(dir.path().join("guard.sqlite"))
+        .await
+        .unwrap();
+    b.execute(request("create", create())).await.unwrap();
+    for sql in [
+        "UPDATE inventory_events SET occurred_at=0",
+        "DELETE FROM inventory_events WHERE sequence=2",
+        "INSERT OR REPLACE INTO inventory_events VALUES(2,jsonb('{}'),0,'create')",
+        "INSERT INTO inventory_events VALUES(4,jsonb('{}'),0,'create')",
+        "UPDATE inventory_commands SET command='{}'",
+        "DELETE FROM inventory_commands",
+        "INSERT OR REPLACE INTO inventory_commands VALUES('create','{}',1,2)",
+    ] {
+        let error = run_sql(&b, sql).await.unwrap_err().to_string();
+        assert!(error.contains("append"), "{sql}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn commands_and_events_must_match_on_open() {
+    for damage in [
+        // A whole tail batch, part of a batch, a lost command and a wrong range.
+        "DELETE FROM orders; DELETE FROM inventory_events WHERE sequence=3",
+        "DELETE FROM orders; DELETE FROM inventory_events WHERE sequence>1; DELETE FROM inventory_commands WHERE id='order'",
+        "PRAGMA foreign_keys=OFF; DELETE FROM inventory_commands WHERE id='order'",
+        "UPDATE inventory_commands SET last_sequence=9 WHERE id='order'",
+        "UPDATE inventory_commands SET first_sequence=2 WHERE id='order'",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.sqlite");
+        let b = Backend::open(&path).await.unwrap();
+        b.execute(request("create", create())).await.unwrap();
+        b.execute(request("order", order())).await.unwrap();
+        allow_history_edits(&mut b.state.lock().await.connection).await;
+        run_sql(&b, damage).await.unwrap();
+        assert!(
+            matches!(b.rebuild_projections().await, Err(StorageError::Corrupt(_))),
+            "{damage}"
+        );
+        drop(b);
+        assert!(
+            matches!(Backend::open(&path).await, Err(StorageError::Corrupt(_))),
+            "{damage}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn retries_compare_values_and_never_report_a_recorded_operation_as_unsaved() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Backend::open(dir.path().join("retry.sqlite"))
+        .await
+        .unwrap();
+    let req = request("create", create());
+    let receipt = b.execute(req.clone()).await.unwrap();
+    allow_history_edits(&mut b.state.lock().await.connection).await;
+    run_sql(
+        &b,
+        r#"UPDATE inventory_commands SET command='{"CreateProduct": {"opening_quantity": 3, "product": {"price": 100, "barcode": null, "name": "Tea", "id": "p"}}}'"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(b.execute(req.clone()).await.unwrap(), receipt);
+    run_sql(
+        &b,
+        "UPDATE inventory_events SET payload=jsonb('{}') WHERE sequence=2",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        b.execute(req.clone()).await,
+        Err(ExecuteError::RecordedUnreadable(StorageError::Corrupt(_)))
+    ));
+    run_sql(&b, "UPDATE inventory_commands SET command='{}'")
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.execute(req).await,
+        Err(ExecuteError::RecordedUnreadable(StorageError::Corrupt(_)))
+    ));
+}
+
+#[tokio::test]
+async fn damaged_order_index_is_rebuilt_on_open_and_reported() {
+    for damage in [
+        "DELETE FROM orders",
+        "UPDATE orders SET id='other'",
+        "INSERT INTO orders(sequence,id) VALUES(1,'extra')",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let a = Backend::open(&path).await.unwrap();
+        a.execute(request("create", create())).await.unwrap();
+        let stale = Backend::open(&path).await.unwrap();
+        a.execute(request("order", order())).await.unwrap();
+        let expected = a.order_history(None).await.unwrap();
+        run_sql(&a, damage).await.unwrap();
+        // A running backend reloading after another writer does not repair.
+        assert!(matches!(
+            stale.execute(request("second", order())).await,
+            Err(ExecuteError::NotCommitted(StorageError::Corrupt(_)))
+        ));
+        let reopened = Backend::open(&path).await.unwrap();
+        assert!(reopened.rebuilt_on_open());
+        assert_eq!(reopened.order_history(None).await.unwrap(), expected);
+        assert!(!Backend::open(&path).await.unwrap().rebuilt_on_open());
+    }
+}
+
+#[tokio::test]
+async fn duplicate_order_ids_are_rejected_and_corrupt_in_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("duplicate.sqlite");
+    let b = Backend::open(&path).await.unwrap();
+    b.execute(request("create", create())).await.unwrap();
+    b.execute(request("order", order())).await.unwrap();
+    assert_eq!(
+        b.execute(request("second", order())).await,
+        Err(ExecuteError::Rejected(Rejection::DuplicateOrder))
+    );
+    assert_eq!(b.snapshot().await.unwrap().quantity("p"), Some(2));
+    run_sql(
+        &b,
+        "BEGIN; INSERT INTO inventory_events SELECT 4,payload,occurred_at,'second' FROM inventory_events WHERE sequence=3; INSERT INTO inventory_commands SELECT 'second',command,4,4 FROM inventory_commands WHERE id='order'; COMMIT;",
+    )
+    .await
+    .unwrap();
+    drop(b);
+    assert!(matches!(
+        Backend::open(&path).await,
+        Err(StorageError::Corrupt(_))
+    ));
+}
+
+#[tokio::test]
+async fn order_history_pages_cover_every_order_once_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let b = Backend::open(dir.path().join("pages.sqlite"))
+        .await
+        .unwrap();
+    let mut command = create();
+    if let Command::CreateProduct {
+        opening_quantity, ..
+    } = &mut command
+    {
+        *opening_quantity = 100;
+    }
+    b.execute(request("create", command)).await.unwrap();
+    assert_eq!(b.order_history(None).await.unwrap().orders, []);
+    for index in 0..=super::ORDER_PAGE_SIZE {
+        // Exactly one full page must not advertise an older one.
+        if index == super::ORDER_PAGE_SIZE {
+            let page = b.order_history(None).await.unwrap();
+            assert_eq!(page.orders.len(), super::ORDER_PAGE_SIZE);
+            assert_eq!(page.older_before, None);
+        }
+        let mut command = order();
+        if let Command::CreateOrder { id, .. } = &mut command {
+            *id = format!("order-{index}");
+        }
+        b.execute(request(&format!("op-{index}"), command))
+            .await
+            .unwrap();
+    }
+    let first = b.order_history(None).await.unwrap();
+    assert_eq!(first.orders.len(), super::ORDER_PAGE_SIZE);
+    let second = b.order_history(first.older_before).await.unwrap();
+    assert_eq!(second.older_before, None);
+    let sequences: Vec<_> = first
+        .orders
+        .iter()
+        .chain(&second.orders)
+        .map(|recorded| recorded.sequence)
+        .collect();
+    assert_eq!(sequences, (3..=53).rev().collect::<Vec<i64>>());
+}
+
+#[tokio::test]
+async fn different_schema_is_incompatible_rather_than_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schema.sqlite");
+    let b = Backend::open(&path).await.unwrap();
+    run_sql(&b, "UPDATE _sqlx_migrations SET checksum=x'00'")
+        .await
+        .unwrap();
+    drop(b);
+    assert!(matches!(
+        Backend::open(&path).await,
+        Err(StorageError::Incompatible(_))
+    ));
 }

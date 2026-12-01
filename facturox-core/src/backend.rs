@@ -6,29 +6,41 @@
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-use crate::domain::{Command, Event, EventEnvelope, Inventory};
-use serde::{Deserialize, Serialize};
+use crate::{
+    domain::{Command, Event, EventEnvelope, Inventory, Order},
+    error::{ExecuteError, Rejection, SettingsError, StorageError},
+    stored,
+};
 use sqlx::{Connection, SqliteConnection};
 use std::{path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Orders returned by one [`Backend::order_history`] call.
+const ORDER_PAGE_SIZE: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub operation_id: String,
-
     pub command: Command,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The events recorded for one operation, read back unchanged on exact retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
-    pub order: i64,
-    pub events: Vec<Event>,
-    pub envelopes: Vec<EventEnvelope>,
+    /// Position of the last event in this batch.
+    pub sequence: i64,
+    pub events: Vec<EventEnvelope>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Error {
-    Rejected(String),
-
-    Uncertain(String),
+pub struct RecordedOrder {
+    pub sequence: i64,
+    pub order: Order,
+}
+/// Recorded orders, most recently committed first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrderPage {
+    pub orders: Vec<RecordedOrder>,
+    /// Pass to [`Backend::order_history`] for older orders; `None` at the end.
+    pub older_before: Option<i64>,
 }
 /// Operator-entered details, not fiscal verification or Inventory events.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,12 +50,14 @@ pub struct CompanyDetails {
     pub address: String,
     pub contact: String,
 }
-fn validate_field(value: &str, field: &str, max_chars: usize) -> Result<String, Error> {
+fn validate_field(
+    value: &str,
+    field: &'static str,
+    max_chars: usize,
+) -> Result<String, SettingsError> {
     let value = value.trim();
     if value.chars().count() > max_chars || value.chars().any(char::is_control) {
-        return Err(Error::Rejected(format!(
-            "{field} must contain at most {max_chars} characters and no control characters."
-        )));
+        return Err(SettingsError::InvalidField { field, max_chars });
     }
     Ok(value.to_owned())
 }
@@ -52,6 +66,7 @@ fn validate_field(value: &str, field: &str, max_chars: usize) -> Result<String, 
 #[derive(Clone)]
 pub struct Backend {
     state: Arc<Mutex<BackendState>>,
+    rebuilt_on_open: bool,
 }
 struct BackendState {
     connection: SqliteConnection,
@@ -59,121 +74,351 @@ struct BackendState {
     #[cfg(test)]
     reloads: usize,
 }
-fn uncertain(error: impl std::fmt::Display) -> Error {
-    Error::Uncertain(error.to_string())
+fn corrupt(error: impl std::fmt::Display) -> StorageError {
+    StorageError::Corrupt(error.to_string())
+}
+/// Require a write to touch exactly the row it targets.
+fn require_one_row(changed: u64, target: &str) -> Result<(), StorageError> {
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(corrupt(format!("Expected to write one {target} row")))
+    }
+}
+/// Result of the work done under the write lock, before any COMMIT.
+enum Prepared {
+    /// Answered from existing records; there is nothing to commit.
+    Settled(Result<Receipt, ExecuteError>),
+    Staged {
+        inventory: Inventory,
+        receipt: Receipt,
+        reloaded: bool,
+    },
+}
+struct EventRow {
+    sequence: i64,
+    /// Absent when the stored bytes are not valid JSONB.
+    payload: Option<String>,
+    occurred_at: i64,
+    operation_id: String,
+}
+impl EventRow {
+    fn decode(self) -> Result<EventEnvelope, StorageError> {
+        let payload = self
+            .payload
+            .ok_or_else(|| corrupt("Event payload is not valid JSONB"))?;
+        let event = stored::decode_event(&payload)?;
+        if self.occurred_at < 0
+            || self.operation_id.trim().is_empty()
+            || matches!(&event, Event::OrderCreated(order) if order.created_at != self.occurred_at)
+        {
+            return Err(corrupt("Invalid event recording metadata"));
+        }
+        Ok(EventEnvelope {
+            sequence: self.sequence,
+            operation_id: self.operation_id,
+            occurred_at: self.occurred_at,
+            event,
+        })
+    }
+}
+#[derive(PartialEq, Eq)]
+struct OrderIndexRow {
+    sequence: i64,
+    id: String,
+}
+/// State derived from the fully checked event log.
+struct Log {
+    inventory: Inventory,
+    /// What the `orders` index must contain.
+    orders: Vec<OrderIndexRow>,
 }
 // A head comparison is valid for the append-only event log. In-place edits are
 // unsupported; reopen or explicitly rebuild to audit the full event log.
-async fn event_head(connection: &mut SqliteConnection) -> Result<i64, Error> {
-    sqlx::query_scalar!(
-        "SELECT COALESCE(MAX(\"order\"), 0) AS \"head!: i64\" FROM inventory_events"
+async fn event_head(connection: &mut SqliteConnection) -> Result<i64, StorageError> {
+    Ok(sqlx::query_scalar!(
+        "SELECT COALESCE(MAX(sequence), 0) AS \"head!: i64\" FROM inventory_events"
     )
     .fetch_one(connection)
-    .await
-    .map_err(uncertain)
+    .await?)
 }
-async fn replay(connection: &mut SqliteConnection) -> Result<Inventory, Error> {
-    let rows = sqlx::query!(
-        "SELECT \"order\", json(payload) AS \"payload!: String\", occurred_at, operation_id FROM inventory_events ORDER BY \"order\""
+/// Check that the commands' event ranges cover the whole log exactly once. This
+/// detects a removed tail, unless its commands were removed as well.
+async fn check_commands(
+    connection: &mut SqliteConnection,
+    events: &[EventEnvelope],
+) -> Result<(), StorageError> {
+    let commands = sqlx::query!(
+        "SELECT id, first_sequence, last_sequence FROM inventory_commands ORDER BY first_sequence"
     )
     .fetch_all(connection)
-    .await
-    .map_err(uncertain)?;
-    let mut inventory = Inventory::default();
-    for row in rows {
-        if inventory.order.checked_add(1) != Some(row.order) {
-            return Err(uncertain("Noncontiguous inventory event order"));
-        }
-        let event: Event = serde_json::from_str(&row.payload).map_err(uncertain)?;
-        if row.occurred_at < 0
-            || row.operation_id.trim().is_empty()
-            || matches!(&event, Event::OrderCreated(order) if order.created_at != row.occurred_at)
-        {
-            return Err(uncertain("Invalid event recording metadata"));
-        }
-        inventory.apply(&event).map_err(uncertain)?;
-    }
-    Ok(inventory)
-}
-async fn project(
-    connection: &mut SqliteConnection,
-    event: &Event,
-    inventory: &Inventory,
-) -> Result<(), Error> {
-    match event {
-        Event::ProductCreated(p) => {
-            sqlx::query!(
-                "INSERT INTO products(id,name,barcode,price,quantity) VALUES(?,?,?,?,0)",
-                p.id,
-                p.name,
-                p.barcode,
-                p.price
-            )
-            .execute(connection)
-            .await
-            .map_err(uncertain)?;
-        }
-        Event::ProductQuantityAdjusted { product_id, .. } => {
-            let q = inventory
-                .quantities
-                .get(product_id)
-                .ok_or_else(|| uncertain("Missing quantity"))?;
-            sqlx::query!(
-                "UPDATE products SET quantity=? WHERE id=?",
-                q.quantity,
-                product_id
-            )
-            .execute(connection)
-            .await
-            .map_err(uncertain)?;
-        }
-        Event::OrderCreated(order) => {
-            for line in &order.lines {
-                let q = inventory
-                    .quantities
-                    .get(&line.product_id)
-                    .ok_or_else(|| uncertain("Missing quantity"))?;
-                sqlx::query!(
-                    "UPDATE products SET quantity=? WHERE id=?",
-                    q.quantity,
-                    line.product_id
-                )
-                .execute(&mut *connection)
-                .await
-                .map_err(uncertain)?;
+    .await?;
+    let mut events = events.iter().peekable();
+    for command in commands {
+        for expected in command.first_sequence..=command.last_sequence {
+            if !events
+                .next()
+                .is_some_and(|e| e.sequence == expected && e.operation_id == command.id)
+            {
+                return Err(corrupt("A recorded command does not match its events"));
             }
-            let payload = serde_json::to_string(order).map_err(uncertain)?;
-            sqlx::query!(
-                "INSERT INTO orders(id,payload) VALUES(?,jsonb(?))",
-                order.id,
-                payload
-            )
-            .execute(connection)
-            .await
-            .map_err(uncertain)?;
         }
+    }
+    if events.peek().is_some() {
+        return Err(corrupt("Recorded events have no matching command"));
     }
     Ok(())
+}
+async fn load_log(connection: &mut SqliteConnection) -> Result<Log, StorageError> {
+    let events = sqlx::query_as!(
+        EventRow,
+        "SELECT sequence, CASE WHEN json_valid(payload, 8) THEN json(payload) END AS \"payload?: String\", occurred_at, operation_id FROM inventory_events ORDER BY sequence"
+    )
+    .fetch_all(&mut *connection)
+    .await?
+    .into_iter()
+    .map(EventRow::decode)
+    .collect::<Result<Vec<_>, _>>()?;
+    check_commands(connection, &events).await?;
+    let mut inventory = Inventory::default();
+    let mut orders = Vec::new();
+    for envelope in events {
+        inventory.apply(&envelope.event).map_err(corrupt)?;
+        if inventory.sequence() != envelope.sequence {
+            return Err(corrupt("Noncontiguous event sequence"));
+        }
+        if let Event::OrderCreated(order) = envelope.event {
+            orders.push(OrderIndexRow {
+                sequence: envelope.sequence,
+                id: order.id,
+            });
+        }
+    }
+    Ok(Log { inventory, orders })
+}
+async fn orders_intact(
+    connection: &mut SqliteConnection,
+    expected: &[OrderIndexRow],
+) -> Result<bool, StorageError> {
+    let actual = sqlx::query_as!(
+        OrderIndexRow,
+        "SELECT sequence, id FROM orders ORDER BY sequence"
+    )
+    .fetch_all(connection)
+    .await?;
+    Ok(actual == expected)
+}
+/// Reload state after another writer. Never repairs: that only happens on open
+/// or through an explicit rebuild.
+async fn replay(connection: &mut SqliteConnection) -> Result<Inventory, StorageError> {
+    let log = load_log(&mut *connection).await?;
+    if !orders_intact(connection, &log.orders).await? {
+        return Err(corrupt(
+            "The order index does not match recorded events; restart the app to rebuild it",
+        ));
+    }
+    Ok(log.inventory)
+}
+/// Write one `orders` row, for both new commands and rebuilds.
+async fn index_order(
+    connection: &mut SqliteConnection,
+    sequence: i64,
+    id: &str,
+) -> Result<(), StorageError> {
+    let changed = sqlx::query!("INSERT INTO orders(sequence,id) VALUES(?,?)", sequence, id)
+        .execute(connection)
+        .await?
+        .rows_affected();
+    require_one_row(changed, "order index")
+}
+/// Rebuild the order index, but only from a log that passes every check.
+async fn rebuild(connection: &mut SqliteConnection) -> Result<Inventory, StorageError> {
+    let mut tx = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let log = load_log(&mut tx).await?;
+    sqlx::query!("DELETE FROM orders").execute(&mut *tx).await?;
+    for order in &log.orders {
+        index_order(&mut tx, order.sequence, &order.id).await?;
+    }
+    tx.commit().await?;
+    Ok(log.inventory)
+}
+/// Read back the events recorded for an operation.
+async fn read_receipt(
+    connection: &mut SqliteConnection,
+    operation_id: &str,
+    first: i64,
+    last: i64,
+) -> Result<Receipt, StorageError> {
+    let events = sqlx::query_as!(
+        EventRow,
+        "SELECT sequence, CASE WHEN json_valid(payload, 8) THEN json(payload) END AS \"payload?: String\", occurred_at, operation_id FROM inventory_events WHERE sequence BETWEEN ? AND ? ORDER BY sequence",
+        first,
+        last
+    )
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(EventRow::decode)
+    .collect::<Result<Vec<_>, _>>()?;
+    let complete = events.last().is_some_and(|event| event.sequence == last)
+        && (first..=last)
+            .zip(&events)
+            .all(|(sequence, e)| e.sequence == sequence && e.operation_id == operation_id);
+    if !complete {
+        return Err(corrupt("A recorded command does not match its events"));
+    }
+    Ok(Receipt {
+        sequence: last,
+        events,
+    })
+}
+/// Write one decided batch: its events, order index rows and retry identity.
+async fn append(
+    connection: &mut SqliteConnection,
+    inventory: &mut Inventory,
+    request: &Request,
+    decided: Vec<Event>,
+    occurred_at: i64,
+) -> Result<Receipt, StorageError> {
+    let mut events = Vec::with_capacity(decided.len());
+    for event in decided {
+        inventory.apply(&event).map_err(corrupt)?;
+        let sequence = inventory.sequence();
+        let payload = stored::encode_event(&event)?;
+        let changed = sqlx::query!(
+            "INSERT INTO inventory_events(sequence,payload,occurred_at,operation_id) VALUES(?,jsonb(?),?,?)",
+            sequence,
+            payload,
+            occurred_at,
+            request.operation_id
+        )
+        .execute(&mut *connection)
+        .await?
+        .rows_affected();
+        require_one_row(changed, "event")?;
+        if let Event::OrderCreated(order) = &event {
+            index_order(&mut *connection, sequence, &order.id).await?;
+        }
+        events.push(EventEnvelope {
+            sequence,
+            operation_id: request.operation_id.clone(),
+            occurred_at,
+            event,
+        });
+    }
+    let first = events
+        .first()
+        .map(|event| event.sequence)
+        .ok_or_else(|| corrupt("A command produced no events"))?;
+    let receipt = Receipt {
+        sequence: inventory.sequence(),
+        events,
+    };
+    let command = stored::encode_command(&request.command)?;
+    let changed = sqlx::query!(
+        "INSERT INTO inventory_commands(id,command,first_sequence,last_sequence) VALUES(?,?,?,?)",
+        request.operation_id,
+        command,
+        first,
+        receipt.sequence
+    )
+    .execute(&mut *connection)
+    .await?
+    .rows_affected();
+    require_one_row(changed, "command")?;
+    Ok(receipt)
+}
+async fn prepare(
+    connection: &mut SqliteConnection,
+    cached: &Inventory,
+    request: &Request,
+) -> Result<Prepared, StorageError> {
+    if let Some(previous) = sqlx::query!(
+        "SELECT command, first_sequence, last_sequence FROM inventory_commands WHERE id=?",
+        request.operation_id
+    )
+    .fetch_optional(&mut *connection)
+    .await?
+    {
+        // From here the operation is known to be recorded: no failure may
+        // suggest otherwise. Compare values, not JSON text.
+        let result = match stored::decode_command(&previous.command) {
+            Ok(command) if command == request.command => read_receipt(
+                connection,
+                &request.operation_id,
+                previous.first_sequence,
+                previous.last_sequence,
+            )
+            .await
+            .map_err(ExecuteError::RecordedUnreadable),
+            Ok(_) => Err(ExecuteError::OperationConflict),
+            Err(error) => Err(ExecuteError::RecordedUnreadable(error)),
+        };
+        return Ok(Prepared::Settled(result));
+    }
+    let reloaded = event_head(&mut *connection).await? != cached.sequence();
+    let mut inventory = if reloaded {
+        replay(&mut *connection).await?
+    } else {
+        cached.clone()
+    };
+    if let Command::CreateOrder { id, .. } = &request.command
+        && sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM orders WHERE id=?) AS \"found!: bool\"",
+            id
+        )
+        .fetch_one(&mut *connection)
+        .await?
+    {
+        return Ok(Prepared::Settled(Err(ExecuteError::Rejected(
+            Rejection::DuplicateOrder,
+        ))));
+    }
+    let occurred_at = sqlx::query_scalar!(
+        "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS \"occurred_at!: i64\""
+    )
+    .fetch_one(&mut *connection)
+    .await?;
+    let decided = match inventory.decide(&request.command, occurred_at) {
+        Ok(events) => events,
+        Err(error) => {
+            return Ok(Prepared::Settled(Err(ExecuteError::Rejected(
+                Rejection::Command(error),
+            ))));
+        }
+    };
+    let receipt = append(connection, &mut inventory, request, decided, occurred_at).await?;
+    Ok(Prepared::Staged {
+        inventory,
+        receipt,
+        reloaded,
+    })
 }
 impl Backend {
     /// Open once at composition time using the platform data directory.
     /// # Errors
     /// Returns an error if the directory, database or event log cannot be opened.
-    pub async fn open_default() -> Result<Self, Error> {
+    pub async fn open_default() -> Result<Self, StorageError> {
         let dirs = directories::ProjectDirs::from("", "", "facturox")
-            .ok_or_else(|| uncertain("No platform data directory"))?;
+            .ok_or_else(|| StorageError::Unavailable("No platform data directory".into()))?;
         Self::open(dirs.data_dir().join("db.sqlite")).await
     }
     /// Open an explicit database, useful for isolated tests and maintenance.
+    /// Checks all recorded history. If only the order index is wrong, rebuilds
+    /// it and reports that through [`Self::rebuilt_on_open`].
     /// # Errors
     /// Returns an error for migration, event log or filesystem failures.
-    pub async fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
-        let mut connection = crate::database::open(path.as_ref())
-            .await
-            .map_err(uncertain)?;
-        let mut tx = connection.begin().await.map_err(uncertain)?;
-        let inventory = replay(&mut tx).await?;
-        tx.commit().await.map_err(uncertain)?;
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let mut connection = crate::database::open(path.as_ref()).await?;
+        let mut tx = connection.begin().await?;
+        let log = load_log(&mut tx).await?;
+        let intact = orders_intact(&mut tx, &log.orders).await?;
+        tx.commit().await?;
+        let inventory = if intact {
+            log.inventory
+        } else {
+            rebuild(&mut connection).await?
+        };
         Ok(Self {
             state: Arc::new(Mutex::new(BackendState {
                 connection,
@@ -181,26 +426,32 @@ impl Backend {
                 #[cfg(test)]
                 reloads: 0,
             })),
+            rebuilt_on_open: !intact,
         })
+    }
+    /// Whether opening found and rebuilt a damaged order index. Tell the operator.
+    #[must_use]
+    pub const fn rebuilt_on_open(&self) -> bool {
+        self.rebuilt_on_open
     }
     /// Return a consistent event-derived snapshot.
     /// # Errors
     /// Fails safely on invalid event entries or unreadable storage.
-    pub async fn snapshot(&self) -> Result<Inventory, Error> {
+    pub async fn snapshot(&self) -> Result<Inventory, StorageError> {
         let mut state = self.state.lock().await;
         let BackendState {
             connection,
             inventory,
             ..
         } = &mut *state;
-        let mut tx = connection.begin().await.map_err(uncertain)?;
+        let mut tx = connection.begin().await?;
         let head = event_head(&mut tx).await?;
-        let refreshed = if head == inventory.order {
+        let refreshed = if head == inventory.sequence() {
             None
         } else {
             Some(replay(&mut tx).await?)
         };
-        tx.commit().await.map_err(uncertain)?;
+        tx.commit().await?;
         if let Some(refreshed) = refreshed {
             state.inventory = refreshed;
             #[cfg(test)]
@@ -212,158 +463,93 @@ impl Backend {
     }
     /// Commit events, projections and exact-retry identity in one write transaction.
     /// # Errors
-    /// Rejected outcomes are definite; uncertain outcomes require exact retry.
-    pub async fn execute(&self, request: Request) -> Result<Receipt, Error> {
+    /// See [`ExecuteError`]: each variant states what is known to be recorded.
+    pub async fn execute(&self, request: Request) -> Result<Receipt, ExecuteError> {
         if request.operation_id.trim().is_empty() {
-            return Err(Error::Rejected("Missing operation id".into()));
+            return Err(ExecuteError::Rejected(Rejection::MissingOperationId));
         }
-        let payload = serde_json::to_string(&request).map_err(uncertain)?;
         let mut state = self.state.lock().await;
         let BackendState {
             connection,
             inventory: cached,
             ..
         } = &mut *state;
+        // Keep these phases separate: only a COMMIT error leaves the outcome unknown.
         let mut tx = connection
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .map_err(uncertain)?;
-        if let Some(previous) = sqlx::query!(
-            "SELECT request, receipt FROM inventory_commands WHERE id=?",
-            request.operation_id
-        )
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(uncertain)?
-        {
-            if previous.request != payload {
-                return Err(Error::Rejected(
-                    "Operation id reused with conflicting payload".into(),
-                ));
-            }
-            return serde_json::from_str(&previous.receipt).map_err(uncertain);
-        }
-        let head = event_head(&mut tx).await?;
-        let reloaded = head != cached.order;
-        let mut inventory = if reloaded {
-            replay(&mut tx).await?
-        } else {
-            cached.clone()
-        };
-
-        let occurred_at = sqlx::query_scalar!(
-            "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS \"occurred_at!: i64\""
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(uncertain)?;
-        let events = inventory
-            .decide(&request.command, occurred_at)
-            .map_err(Error::Rejected)?;
-        let mut envelopes = Vec::with_capacity(events.len());
-        for event in &events {
-            inventory.apply(event).map_err(uncertain)?;
-            let json = serde_json::to_string(event).map_err(uncertain)?;
-            sqlx::query!(
-                "INSERT INTO inventory_events(\"order\",payload,occurred_at,operation_id) VALUES(?,jsonb(?),?,?)",
-                inventory.order,
-                json,
-                occurred_at,
-                request.operation_id
-            )
-            .execute(&mut *tx)
+            .map_err(|error| ExecuteError::NotCommitted(error.into()))?;
+        let prepared = prepare(&mut tx, cached, &request)
             .await
-            .map_err(uncertain)?;
-            project(&mut tx, event, &inventory).await?;
-            envelopes.push(EventEnvelope {
-                order: inventory.order,
-                operation_id: request.operation_id.clone(),
-                occurred_at,
-                event: event.clone(),
+            .map_err(ExecuteError::NotCommitted)?;
+        match prepared {
+            Prepared::Settled(result) => result,
+            Prepared::Staged {
+                inventory,
+                receipt,
+                reloaded,
+            } => {
+                tx.commit()
+                    .await
+                    .map_err(|error| ExecuteError::CommitUnknown(error.to_string()))?;
+                state.inventory = inventory;
+                #[cfg(test)]
+                if reloaded {
+                    state.reloads += 1;
+                }
+                #[cfg(not(test))]
+                let _ = reloaded;
+                Ok(receipt)
+            }
+        }
+    }
+    /// Read one page of recorded orders, newest first. Pages follow commit
+    /// sequence, which clock changes cannot reorder.
+    /// # Errors
+    /// Fails if storage is unreadable or the index points to another event type.
+    pub async fn order_history(&self, before: Option<i64>) -> Result<OrderPage, StorageError> {
+        let before = before.unwrap_or(i64::MAX);
+        // One extra row shows whether an older page exists.
+        let limit = i64::try_from(ORDER_PAGE_SIZE + 1).map_err(corrupt)?;
+        let mut state = self.state.lock().await;
+        let rows = sqlx::query_as!(
+            EventRow,
+            "SELECT e.sequence AS \"sequence!\", CASE WHEN json_valid(e.payload, 8) THEN json(e.payload) END AS \"payload?: String\", e.occurred_at, e.operation_id FROM orders o JOIN inventory_events e ON e.sequence = o.sequence WHERE o.sequence < ? ORDER BY o.sequence DESC LIMIT ?",
+            before,
+            limit
+        )
+        .fetch_all(&mut state.connection)
+        .await?;
+        let more = rows.len() > ORDER_PAGE_SIZE;
+        let mut orders = Vec::with_capacity(rows.len().min(ORDER_PAGE_SIZE));
+        for row in rows.into_iter().take(ORDER_PAGE_SIZE) {
+            let envelope = row.decode()?;
+            let Event::OrderCreated(order) = envelope.event else {
+                return Err(corrupt("The order index points to another event type"));
+            };
+            orders.push(RecordedOrder {
+                sequence: envelope.sequence,
+                order,
             });
         }
-        let receipt = Receipt {
-            order: inventory.order,
-            events,
-            envelopes,
-        };
-        let json = serde_json::to_string(&receipt).map_err(uncertain)?;
-        sqlx::query!(
-            "INSERT INTO inventory_commands(id,request,receipt) VALUES(?,?,?)",
-            request.operation_id,
-            payload,
-            json
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(uncertain)?;
-        tx.commit().await.map_err(uncertain)?;
-        state.inventory = inventory;
-        #[cfg(test)]
-        if reloaded {
-            state.reloads += 1;
-        }
-        Ok(receipt)
+        let older_before = orders.last().filter(|_| more).map(|o| o.sequence);
+        Ok(OrderPage {
+            orders,
+            older_before,
+        })
     }
-    /// Atomically regenerate disposable projections from the authoritative event log.
+    /// Atomically rebuild the order index from the authoritative event log.
     /// # Errors
-    /// Invalid event entries or projection errors roll back the entire rebuild.
-    pub async fn rebuild_projections(&self) -> Result<(), Error> {
+    /// Invalid history or index errors roll back the entire rebuild.
+    pub async fn rebuild_projections(&self) -> Result<(), StorageError> {
         let mut state = self.state.lock().await;
-        let BackendState {
-            connection,
-            inventory: cached,
-            ..
-        } = &mut *state;
-        let mut tx = connection
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(uncertain)?;
-        let inventory = replay(&mut tx).await?;
-        sqlx::query!("DELETE FROM orders")
-            .execute(&mut *tx)
-            .await
-            .map_err(uncertain)?;
-        sqlx::query!("DELETE FROM products")
-            .execute(&mut *tx)
-            .await
-            .map_err(uncertain)?;
-        for p in inventory.products.values() {
-            let q = inventory
-                .quantities
-                .get(&p.id)
-                .ok_or_else(|| uncertain("Missing quantity"))?;
-            sqlx::query!(
-                "INSERT INTO products(id,name,barcode,price,quantity) VALUES(?,?,?,?,?)",
-                p.id,
-                p.name,
-                p.barcode,
-                p.price,
-                q.quantity
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(uncertain)?;
-        }
-        for order in inventory.orders.values() {
-            let payload = serde_json::to_string(order).map_err(uncertain)?;
-            sqlx::query!(
-                "INSERT INTO orders(id,payload) VALUES(?,jsonb(?))",
-                order.id,
-                payload
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(uncertain)?;
-        }
-        tx.commit().await.map_err(uncertain)?;
-        *cached = inventory;
+        state.inventory = rebuild(&mut state.connection).await?;
         Ok(())
     }
     /// Read company details independently of the inventory event log.
     /// # Errors
     /// Returns storage failures or a missing settings record.
-    pub async fn load_company_details(&self) -> Result<CompanyDetails, Error> {
+    pub async fn load_company_details(&self) -> Result<CompanyDetails, StorageError> {
         let mut state = self.state.lock().await;
         sqlx::query_as!(
             CompanyDetails,
@@ -371,15 +557,15 @@ impl Backend {
         )
         .fetch_one(&mut state.connection)
         .await
-        .map_err(uncertain)
+        .map_err(StorageError::from)
     }
     /// Validate and atomically save company details without changing appearance.
     /// # Errors
-    /// Returns a definite validation rejection or an uncertain storage failure.
+    /// Returns an invalid field or a storage failure.
     pub async fn save_company_details(
         &self,
         details: &CompanyDetails,
-    ) -> Result<CompanyDetails, Error> {
+    ) -> Result<CompanyDetails, SettingsError> {
         let details = CompanyDetails {
             business_name: validate_field(&details.business_name, "Business name", 200)?,
             tax_identifier: validate_field(&details.tax_identifier, "Tax identifier", 64)?,
@@ -388,35 +574,32 @@ impl Backend {
         };
         let mut state = self.state.lock().await;
         let changed = sqlx::query!("UPDATE app_settings SET business_name=?, tax_identifier=?, address=?, contact=? WHERE id=1", details.business_name, details.tax_identifier, details.address, details.contact)
-            .execute(&mut state.connection).await.map_err(uncertain)?.rows_affected();
-        if changed != 1 {
-            return Err(uncertain("Missing settings record"));
-        }
+            .execute(&mut state.connection).await?.rows_affected();
+        require_one_row(changed, "settings")?;
         Ok(details)
     }
     /// Read appearance independently of the inventory event log.
     /// # Errors
     /// Returns storage failures.
-    pub async fn dark_theme(&self) -> Result<bool, Error> {
+    pub async fn dark_theme(&self) -> Result<bool, StorageError> {
         let mut state = self.state.lock().await;
         let c = &mut state.connection;
         let value = sqlx::query_scalar!("SELECT theme FROM app_settings WHERE id=1")
             .fetch_one(&mut *c)
-            .await
-            .map_err(uncertain)?;
+            .await?;
         Ok(value == "dark")
     }
     /// Save appearance without creating domain events.
     /// # Errors
     /// Returns storage failures.
-    pub async fn set_dark_theme(&self, dark: bool) -> Result<(), Error> {
+    pub async fn set_dark_theme(&self, dark: bool) -> Result<(), StorageError> {
         let mut state = self.state.lock().await;
         let c = &mut state.connection;
         let theme = if dark { "dark" } else { "light" };
-        sqlx::query!("UPDATE app_settings SET theme=? WHERE id=1", theme)
+        let changed = sqlx::query!("UPDATE app_settings SET theme=? WHERE id=1", theme)
             .execute(&mut *c)
-            .await
-            .map_err(uncertain)?;
-        Ok(())
+            .await?
+            .rows_affected();
+        require_one_row(changed, "settings")
     }
 }

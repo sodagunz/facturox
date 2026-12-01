@@ -1,34 +1,128 @@
 //! One shop-wide aggregate. No persistence or UI dependencies.
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map},
+    fmt,
+};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A checked total exceeded the signed 64-bit centavo range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmountOverflow;
+impl fmt::Display for AmountOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Order amount overflow")
+    }
+}
+impl std::error::Error for AmountOverflow {}
+
+/// Why a new command is not acceptable. The caller may correct and resubmit it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandError {
+    InvalidTimestamp,
+    InvalidProductId,
+    InvalidProductName,
+    NegativePriceOrQuantity,
+    InvalidBarcode,
+    DuplicateProduct,
+    ZeroDelta,
+    UnknownProduct,
+    QuantityOutOfRange,
+    InvalidOrderId,
+    EmptyOrder,
+    DuplicateLine,
+    StaleName,
+    StalePrice,
+    InsufficientQuantity,
+    AmountOverflow,
+}
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidTimestamp => "Invalid recording timestamp",
+            Self::InvalidProductId => "Invalid or duplicate product id",
+            Self::InvalidProductName => {
+                "Name must be trimmed, contain 1–200 characters, and have no control characters"
+            }
+            Self::NegativePriceOrQuantity => "Negative price or quantity",
+            Self::InvalidBarcode => {
+                "Barcode must be trimmed, contain 1–100 characters, and have no control characters"
+            }
+            Self::DuplicateProduct => "Duplicate name or barcode",
+            Self::ZeroDelta => "Delta must be nonzero",
+            Self::UnknownProduct => "Unknown product",
+            Self::QuantityOutOfRange => "Quantity overflow or insufficient quantity",
+            Self::InvalidOrderId => "Invalid order id",
+            Self::EmptyOrder => "Order must contain lines",
+            Self::DuplicateLine => "Duplicate product line",
+            Self::StaleName => "Captured name does not match catalog",
+            Self::StalePrice => "Captured quote does not match catalog",
+            Self::InsufficientQuantity => "Insufficient quantity or nonpositive line",
+            Self::AmountOverflow => "Order amount overflow",
+        })
+    }
+}
+impl std::error::Error for CommandError {}
+impl From<AmountOverflow> for CommandError {
+    fn from(_: AmountOverflow) -> Self {
+        Self::AmountOverflow
+    }
+}
+
+/// Why a recorded fact cannot follow the current state: the history is corrupt
+/// or incompatible, which is never a correctable business rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventError {
+    SequenceOverflow,
+    InvalidProduct,
+    DuplicateProduct,
+    UnknownProduct,
+    InvalidQuantity,
+    InvalidOrder,
+    InvalidOrderLine,
+    AmountOverflow,
+}
+impl fmt::Display for EventError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SequenceOverflow => "Event sequence overflow",
+            Self::InvalidProduct => "Invalid product fact",
+            Self::DuplicateProduct => "Duplicate product identity",
+            Self::UnknownProduct => "Unknown product",
+            Self::InvalidQuantity => "Invalid quantity fact",
+            Self::InvalidOrder => "Invalid order identity or timestamp",
+            Self::InvalidOrderLine => "Invalid order line fact",
+            Self::AmountOverflow => "Order amount overflow",
+        })
+    }
+}
+impl std::error::Error for EventError {}
+impl From<AmountOverflow> for EventError {
+    fn from(_: AmountOverflow) -> Self {
+        Self::AmountOverflow
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Product {
     pub id: String,
     pub name: String,
     pub barcode: Option<String>,
     pub price: i64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProductQuantity {
-    pub product_id: String,
-    pub quantity: i64,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderLine {
     pub product_id: String,
     pub name: String,
     pub unit_price: i64,
     pub quantity: i64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Order {
     pub id: String,
     pub lines: Vec<OrderLine>,
     /// Backend-recorded Unix epoch milliseconds; replay never reads a clock.
     pub created_at: i64,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     CreateProduct {
         product: Product,
@@ -44,7 +138,7 @@ pub enum Command {
         lines: Vec<OrderLine>,
     },
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     ProductCreated(Product),
     ProductQuantityAdjusted {
@@ -55,37 +149,41 @@ pub enum Event {
     OrderCreated(Order),
 }
 /// Ordered historical fact and its application-assigned recording context.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventEnvelope {
-    pub order: i64,
+    /// Position in the event log, not a schema version.
+    pub sequence: i64,
     pub operation_id: String,
     /// Unix epoch milliseconds, captured once per committed command batch.
     pub occurred_at: i64,
     pub event: Event,
 }
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// State needed to decide commands. It changes only through [`Inventory::apply`].
+/// Past orders are not held here: the application checks order ID uniqueness
+/// against recorded history.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inventory {
-    pub order: i64,
-    pub products: BTreeMap<String, Product>,
-    pub quantities: BTreeMap<String, ProductQuantity>,
-    pub orders: BTreeMap<String, Order>,
+    sequence: i64,
+    products: BTreeMap<String, Product>,
+    /// Available whole units (`ProductQuantity`) by product ID.
+    quantities: BTreeMap<String, i64>,
 }
-fn require(ok: bool, message: &str) -> Result<(), String> {
-    if ok { Ok(()) } else { Err(message.into()) }
+fn require<E>(ok: bool, error: E) -> Result<(), E> {
+    if ok { Ok(()) } else { Err(error) }
 }
-fn order_total(lines: &[OrderLine]) -> Result<i64, String> {
+fn order_total(lines: &[OrderLine]) -> Result<i64, AmountOverflow> {
     lines.iter().try_fold(0_i64, |total, line| {
         line.unit_price
             .checked_mul(line.quantity)
             .and_then(|amount| total.checked_add(amount))
-            .ok_or_else(|| "Order amount overflow".into())
+            .ok_or(AmountOverflow)
     })
 }
 impl Order {
     /// Compute the total from the captured lines.
     /// # Errors
     /// Returns an error if a line amount or their sum overflows.
-    pub fn total(&self) -> Result<i64, String> {
+    pub fn total(&self) -> Result<i64, AmountOverflow> {
         order_total(&self.lines)
     }
 }
@@ -93,7 +191,7 @@ impl Command {
     /// Validate acceptance against the current inventory without mutation.
     /// # Errors
     /// Rejects invalid identity, quantity, price, duplicate lines or arithmetic overflow.
-    pub fn validate(&self, inventory: &Inventory) -> Result<(), String> {
+    pub fn validate(&self, inventory: &Inventory) -> Result<(), CommandError> {
         match self {
             Self::CreateProduct {
                 product,
@@ -101,18 +199,18 @@ impl Command {
             } => {
                 require(
                     !product.id.trim().is_empty() && !inventory.products.contains_key(&product.id),
-                    "Invalid or duplicate product id",
+                    CommandError::InvalidProductId,
                 )?;
                 require(
                     !product.name.is_empty()
                         && product.name.chars().count() <= 200
                         && product.name.trim() == product.name
                         && !product.name.chars().any(char::is_control),
-                    "Name must be trimmed, contain 1–200 characters, and have no control characters",
+                    CommandError::InvalidProductName,
                 )?;
                 require(
                     product.price >= 0 && *opening_quantity >= 0,
-                    "Negative price or quantity",
+                    CommandError::NegativePriceOrQuantity,
                 )?;
                 require(
                     product.barcode.as_ref().is_none_or(|b| {
@@ -121,60 +219,48 @@ impl Command {
                             && b.trim() == b
                             && !b.chars().any(char::is_control)
                     }),
-                    "Barcode must be trimmed, contain 1–100 characters, and have no control characters",
+                    CommandError::InvalidBarcode,
                 )?;
                 require(
                     !inventory.products.values().any(|p| {
                         p.name == product.name
                             || product.barcode.is_some() && p.barcode == product.barcode
                     }),
-                    "Duplicate name or barcode",
+                    CommandError::DuplicateProduct,
                 )?;
             }
             Self::AdjustProductQuantity {
                 product_id, delta, ..
             } => {
-                require(*delta != 0, "Delta must be nonzero")?;
+                require(*delta != 0, CommandError::ZeroDelta)?;
                 let quantity = inventory
                     .quantities
                     .get(product_id)
-                    .ok_or("Unknown product")?;
+                    .ok_or(CommandError::UnknownProduct)?;
                 require(
-                    quantity
-                        .quantity
-                        .checked_add(*delta)
-                        .is_some_and(|q| q >= 0),
-                    "Quantity overflow or insufficient quantity",
+                    quantity.checked_add(*delta).is_some_and(|q| q >= 0),
+                    CommandError::QuantityOutOfRange,
                 )?;
             }
             Self::CreateOrder { id, lines } => {
-                require(
-                    !id.trim().is_empty() && !inventory.orders.contains_key(id),
-                    "Invalid or duplicate order id",
-                )?;
-                require(!lines.is_empty(), "Order must contain lines")?;
+                require(!id.trim().is_empty(), CommandError::InvalidOrderId)?;
+                require(!lines.is_empty(), CommandError::EmptyOrder)?;
                 let mut seen = BTreeSet::new();
                 for line in lines {
-                    require(seen.insert(&line.product_id), "Duplicate product line")?;
+                    require(seen.insert(&line.product_id), CommandError::DuplicateLine)?;
                     let product = inventory
                         .products
                         .get(&line.product_id)
-                        .ok_or("Unknown product")?;
-                    require(
-                        line.name == product.name,
-                        "Captured name does not match catalog",
-                    )?;
-                    require(
-                        line.unit_price == product.price,
-                        "Captured quote does not match catalog",
-                    )?;
+                        .ok_or(CommandError::UnknownProduct)?;
+                    require(line.name == product.name, CommandError::StaleName)?;
+                    require(line.unit_price == product.price, CommandError::StalePrice)?;
                     require(
                         line.quantity > 0
                             && inventory
                                 .quantities
                                 .get(&line.product_id)
-                                .is_some_and(|q| q.quantity >= line.quantity),
-                        "Insufficient quantity or nonpositive line",
+                                .is_some_and(|q| *q >= line.quantity),
+                        CommandError::InsufficientQuantity,
                     )?;
                 }
                 order_total(lines)?;
@@ -184,11 +270,28 @@ impl Command {
     }
 }
 impl Inventory {
+    /// Position of the last applied event, or zero before the first.
+    #[must_use]
+    pub const fn sequence(&self) -> i64 {
+        self.sequence
+    }
+    #[must_use]
+    pub fn product(&self, id: &str) -> Option<&Product> {
+        self.products.get(id)
+    }
+    pub fn products(&self) -> btree_map::Values<'_, String, Product> {
+        self.products.values()
+    }
+    /// Available whole units, or `None` for an unknown product.
+    #[must_use]
+    pub fn quantity(&self, product_id: &str) -> Option<i64> {
+        self.quantities.get(product_id).copied()
+    }
     /// Decide without mutation using an explicit recording timestamp (Unix epoch milliseconds).
     /// # Errors
     /// Rejects invalid commands or negative timestamps without mutation.
-    pub fn decide(&self, command: &Command, occurred_at: i64) -> Result<Vec<Event>, String> {
-        require(occurred_at >= 0, "Invalid recording timestamp")?;
+    pub fn decide(&self, command: &Command, occurred_at: i64) -> Result<Vec<Event>, CommandError> {
+        require(occurred_at >= 0, CommandError::InvalidTimestamp)?;
         command.validate(self)?;
         Ok(match command {
             Command::CreateProduct {
@@ -224,62 +327,60 @@ impl Inventory {
         })
     }
     // Replay validates facts, not today's command admission or quote policy.
-    fn validate_event(&self, event: &Event) -> Result<(), String> {
+    fn validate_event(&self, event: &Event) -> Result<(), EventError> {
         match event {
             Event::ProductCreated(p) => {
                 require(
                     !p.id.is_empty() && !self.products.contains_key(&p.id),
-                    "Duplicate or empty product id",
+                    EventError::DuplicateProduct,
                 )?;
-                require(!p.name.is_empty() && p.price >= 0, "Invalid product fact")?;
+                require(
+                    !p.name.is_empty() && p.price >= 0,
+                    EventError::InvalidProduct,
+                )?;
                 require(
                     !self.products.values().any(|existing| {
                         existing.name == p.name
                             || p.barcode.is_some() && existing.barcode == p.barcode
                     }),
-                    "Duplicate product identity",
+                    EventError::DuplicateProduct,
                 )?;
             }
             Event::ProductQuantityAdjusted {
                 product_id, delta, ..
             } => {
-                let q = self.quantities.get(product_id).ok_or("Unknown product")?;
+                let q = self
+                    .quantities
+                    .get(product_id)
+                    .ok_or(EventError::UnknownProduct)?;
                 require(
-                    *delta != 0
-                        && q.quantity
-                            .checked_add(*delta)
-                            .is_some_and(|value| value >= 0),
-                    "Invalid quantity fact",
+                    *delta != 0 && q.checked_add(*delta).is_some_and(|value| value >= 0),
+                    EventError::InvalidQuantity,
                 )?;
             }
             Event::OrderCreated(order) => {
                 require(
-                    !order.id.is_empty()
-                        && !self.orders.contains_key(&order.id)
-                        && !order.lines.is_empty()
-                        && order.created_at >= 0,
-                    "Invalid order identity or timestamp",
+                    !order.id.is_empty() && !order.lines.is_empty() && order.created_at >= 0,
+                    EventError::InvalidOrder,
                 )?;
                 let mut seen = BTreeSet::new();
                 for line in &order.lines {
                     require(
                         seen.insert(&line.product_id)
                             && self.products.contains_key(&line.product_id),
-                        "Duplicate or unknown product line",
+                        EventError::InvalidOrderLine,
                     )?;
                     require(
                         !line.name.is_empty() && line.unit_price >= 0 && line.quantity > 0,
-                        "Invalid order line fact",
+                        EventError::InvalidOrderLine,
                     )?;
                     let q = self
                         .quantities
                         .get(&line.product_id)
-                        .ok_or("Unknown quantity")?;
+                        .ok_or(EventError::UnknownProduct)?;
                     require(
-                        q.quantity
-                            .checked_sub(line.quantity)
-                            .is_some_and(|value| value >= 0),
-                        "Insufficient quantity",
+                        q.checked_sub(line.quantity).is_some_and(|value| value >= 0),
+                        EventError::InvalidQuantity,
                     )?;
                 }
                 order.total()?;
@@ -290,19 +391,16 @@ impl Inventory {
     /// Apply a validated event atomically, also checking replay invariants.
     /// # Errors
     /// Returns an error for corrupt or incompatible event contents.
-    pub fn apply(&mut self, event: &Event) -> Result<(), String> {
+    pub fn apply(&mut self, event: &Event) -> Result<(), EventError> {
         self.validate_event(event)?;
-        let order = self.order.checked_add(1).ok_or("Order overflow")?;
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(EventError::SequenceOverflow)?;
         match event {
             Event::ProductCreated(p) => {
                 self.products.insert(p.id.clone(), p.clone());
-                self.quantities.insert(
-                    p.id.clone(),
-                    ProductQuantity {
-                        product_id: p.id.clone(),
-                        quantity: 0,
-                    },
-                );
+                self.quantities.insert(p.id.clone(), 0);
             }
             Event::ProductQuantityAdjusted {
                 product_id, delta, ..
@@ -310,24 +408,22 @@ impl Inventory {
                 let q = self
                     .quantities
                     .get_mut(product_id)
-                    .ok_or("Unknown product")?;
-                q.quantity = q.quantity.checked_add(*delta).ok_or("Quantity overflow")?;
+                    .ok_or(EventError::UnknownProduct)?;
+                *q = q.checked_add(*delta).ok_or(EventError::InvalidQuantity)?;
             }
             Event::OrderCreated(order) => {
                 for line in &order.lines {
                     let q = self
                         .quantities
                         .get_mut(&line.product_id)
-                        .ok_or("Unknown product")?;
-                    q.quantity = q
-                        .quantity
+                        .ok_or(EventError::UnknownProduct)?;
+                    *q = q
                         .checked_sub(line.quantity)
-                        .ok_or("Quantity overflow")?;
+                        .ok_or(EventError::InvalidQuantity)?;
                 }
-                self.orders.insert(order.id.clone(), order.clone());
             }
         }
-        self.order = order;
+        self.sequence = sequence;
         Ok(())
     }
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO inventory_commands(id,command,first_sequence,last_sequence) VALUES(?,?,?,?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "3763b3db562afeac2d8d21ec4bdc3b5c1c79ecc620943306eeb4c696a4b82d39"
+}
