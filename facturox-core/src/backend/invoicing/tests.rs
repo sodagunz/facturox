@@ -411,3 +411,86 @@ fn killed_during_a_request_never_issues_twice() {
         });
     }
 }
+
+#[tokio::test]
+async fn cash_credit_notes_require_an_issued_invoice() {
+    for approve_first in [false, true] {
+        let dir = tempfile::tempdir().expect("temporary database and fake service");
+        let backend = open_with_sale(dir.path(), PaymentMethod::Cash).await;
+        let arca = fake(dir.path(), FakeMode::Approve);
+        if approve_first {
+            backend
+                .send_invoice(&arca, ORDER)
+                .await
+                .expect("issue original cash invoice");
+        }
+        let returned = shared::request(
+            "return-op",
+            Command::RecordReturn {
+                id: "returned".into(),
+                order_id: "order".into(),
+                lines: vec![crate::domain::ReturnLine {
+                    product_id: "p".into(),
+                    resaleable: 1,
+                    damaged: 0,
+                }],
+                reason: "Returned unopened".into(),
+            },
+        );
+        backend
+            .execute(returned.clone())
+            .await
+            .expect("record return");
+        assert_eq!(
+            backend
+                .fake_credit_notes()
+                .await
+                .expect("read simulated notes")
+                .contains("returned"),
+            approve_first
+        );
+        if !approve_first {
+            backend
+                .process_invoices(&arca)
+                .await
+                .expect("automatic invoice pass");
+            assert_eq!(issued(dir.path()), 0);
+            assert!(
+                backend
+                    .fake_credit_notes()
+                    .await
+                    .expect("read simulated notes")
+                    .is_empty()
+            );
+            backend
+                .send_invoice(&arca, ORDER)
+                .await
+                .expect("issue original cash invoice");
+        }
+        let count = fiscal_event_count(&backend).await;
+        backend
+            .execute(returned)
+            .await
+            .expect("retry recorded return");
+        assert_eq!(fiscal_event_count(&backend).await, count);
+        drop(backend);
+        let reopened = Backend::open(dir.path().join("db.sqlite"))
+            .await
+            .expect("replay the fiscal log");
+        assert_eq!(
+            reopened
+                .fake_credit_notes()
+                .await
+                .expect("read durable notes"),
+            [String::from("returned")].into()
+        );
+        assert_eq!(
+            reopened
+                .fiscal_backlog()
+                .await
+                .expect("read correction backlog")
+                .corrections,
+            0
+        );
+    }
+}

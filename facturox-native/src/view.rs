@@ -452,6 +452,12 @@ impl App {
                 }
                 for returned in &recorded.returns {
                     details = details.push(text(format!("{} · {}", returned.id, returned.reason)));
+                    let correction = if self.fake_credit_notes.contains(&returned.id) {
+                        "Simulated credit note issued (not a fiscal document)"
+                    } else {
+                        next
+                    };
+                    details = details.push(muted(format!("Fiscal correction: {correction}")));
                     for line in &returned.lines {
                         let name = order
                             .lines
@@ -464,7 +470,6 @@ impl App {
                         )));
                     }
                 }
-                details = details.push(muted(format!("Fiscal correction: {next}")));
             }
             details = details.push(self.return_form(recorded));
             history = history.push(inset(self.invoice_request(recorded, details)));

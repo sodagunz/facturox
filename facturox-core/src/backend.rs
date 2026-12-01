@@ -539,7 +539,8 @@ async fn append(
                     order_sequence,
                 };
                 index_return(&mut *connection, &row).await?;
-                invoicing::record_correction(&mut *connection, &order, returned).await?;
+                invoicing::record_correction(&mut *connection, &order, returned, order_sequence)
+                    .await?;
             }
             Event::ProductCreated(_) | Event::ProductQuantityAdjusted { .. } => {}
         }

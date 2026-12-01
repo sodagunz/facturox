@@ -169,6 +169,11 @@ enum StoredFiscalEvent {
         order_id: String,
         fact: StoredFiscalFact,
     },
+    FakeCreditNoteIssued {
+        return_id: String,
+        order_id: String,
+        invoice_code: String,
+    },
     CorrectionRecorded {
         return_id: String,
         order_id: String,
@@ -180,6 +185,17 @@ impl From<FiscalEvent> for StoredFiscalEvent {
     fn from(event: FiscalEvent) -> Self {
         let (order_id, fact) = match event {
             FiscalEvent::Invoice { order_id, fact } => (order_id, fact),
+            FiscalEvent::FakeCreditNoteIssued {
+                return_id,
+                order_id,
+                invoice_code,
+            } => {
+                return Self::FakeCreditNoteIssued {
+                    return_id,
+                    order_id,
+                    invoice_code,
+                };
+            }
             FiscalEvent::CorrectionRecorded {
                 return_id,
                 order_id,
@@ -225,6 +241,17 @@ impl From<StoredFiscalEvent> for FiscalEvent {
     fn from(event: StoredFiscalEvent) -> Self {
         let (order_id, fact) = match event {
             StoredFiscalEvent::Invoice { order_id, fact } => (order_id, fact),
+            StoredFiscalEvent::FakeCreditNoteIssued {
+                return_id,
+                order_id,
+                invoice_code,
+            } => {
+                return Self::FakeCreditNoteIssued {
+                    return_id,
+                    order_id,
+                    invoice_code,
+                };
+            }
             StoredFiscalEvent::CorrectionRecorded {
                 return_id,
                 order_id,

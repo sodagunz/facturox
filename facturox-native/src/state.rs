@@ -48,6 +48,7 @@ pub struct App {
     pub inventory: Inventory,
     pub history: OrderPage,
     pub backlog: FiscalBacklog,
+    pub fake_credit_notes: std::collections::BTreeSet<String>,
     /// Invoicing is separate from `active`, so a slow service never blocks checkout.
     pub invoicing: Invoicing,
     pub invoice_error: String,

@@ -154,6 +154,11 @@ pub(crate) enum FiscalEvent {
     Invoice { order_id: String, fact: FiscalFact },
     /// The obligation to resolve a return's fiscal correction. It is not a
     /// credit note, and it never changes the original invoice's status.
+    FakeCreditNoteIssued {
+        return_id: String,
+        order_id: String,
+        invoice_code: String,
+    },
     CorrectionRecorded {
         return_id: String,
         order_id: String,

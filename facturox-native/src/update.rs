@@ -193,6 +193,7 @@ impl App {
                 };
                 InvoicePass {
                     outcome,
+                    fake_credit_notes: backend.fake_credit_notes().await,
                     read: read.await,
                 }
             },
@@ -395,6 +396,9 @@ impl App {
                 let again = self.invoicing == Invoicing::RunningThenAgain;
                 self.invoicing = Invoicing::Idle;
                 self.invoice_error.clear();
+                if let Ok(notes) = pass.fake_credit_notes {
+                    self.fake_credit_notes = notes;
+                }
                 match pass.read {
                     Ok((statuses, backlog)) => {
                         for (sequence, status) in statuses {

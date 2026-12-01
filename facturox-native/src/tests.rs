@@ -829,6 +829,7 @@ async fn invoice_requests_need_confirmation_and_one_pass_runs_at_a_time() {
         ..FiscalBacklog::default()
     };
     let pass = InvoicePass {
+        fake_credit_notes: Ok(std::collections::BTreeSet::new()),
         outcome: Err(StorageError::Unavailable("disk".into())),
         read: Ok((
             vec![(9, rejected.clone()), (7, rejected.clone())],
