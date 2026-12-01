@@ -376,14 +376,13 @@ impl App {
         for line in &recorded.order.lines {
             let remaining = recorded.returnable(&line.product_id);
             let quantities = draft.quantities.get(&line.product_id);
-            let resaleable =
-                iced::widget::text_input(
-                    "Resaleable units",
-                    quantities.map_or("", |[value, _]| value.as_str()),
-                )
-                .on_input_maybe((enabled && remaining > 0).then(|| {
-                    |value| Message::ReturnQuantity(line.product_id.clone(), false, value)
-                }));
+            let resaleable = iced::widget::text_input(
+                "Resaleable units",
+                quantities.map_or("", |[value, _]| value.as_str()),
+            )
+            .on_input_maybe((enabled && remaining > 0).then_some({
+                |value| Message::ReturnQuantity(line.product_id.clone(), false, value)
+            }));
             let damaged =
                 iced::widget::text_input(
                     "Damaged units",
