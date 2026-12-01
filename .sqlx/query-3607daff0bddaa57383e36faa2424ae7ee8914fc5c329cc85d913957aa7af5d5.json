@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COALESCE(SUM(s.stage='queued'),0) AS \"queued!: i64\", COALESCE(SUM(s.stage='cash_unconfirmed'),0) AS \"cash_unconfirmed!: i64\", COALESCE(SUM(s.stage='rejected'),0) AS \"rejected!: i64\", MIN(e.occurred_at) AS \"oldest_at?: i64\" FROM fiscal_status s JOIN inventory_events e ON e.sequence = s.order_sequence WHERE s.stage <> 'authorized'",
+  "query": "SELECT COALESCE(SUM(s.stage='queued'),0) AS \"queued!: i64\", COALESCE(SUM(s.stage='cash_unconfirmed'),0) AS \"cash_unconfirmed!: i64\", COALESCE(SUM(s.stage='rejected'),0) AS \"rejected!: i64\", (SELECT COUNT(*) FROM returns) AS \"corrections!: i64\", MIN(e.occurred_at) AS \"oldest_at?: i64\" FROM fiscal_status s JOIN inventory_events e ON e.sequence = s.order_sequence WHERE s.stage <> 'authorized'",
   "describe": {
     "columns": [
       {
@@ -22,8 +22,14 @@
         "origin": "Expression"
       },
       {
-        "name": "oldest_at?: i64",
+        "name": "corrections!: i64",
         "ordinal": 3,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "oldest_at?: i64",
+        "ordinal": 4,
         "type_info": "Integer",
         "origin": "Expression"
       }
@@ -35,8 +41,9 @@
       false,
       false,
       false,
+      false,
       true
     ]
   },
-  "hash": "1575c36324a81f9e0531ce0365d8b8bc365572387a8c7a68266ccce16f386745"
+  "hash": "3607daff0bddaa57383e36faa2424ae7ee8914fc5c329cc85d913957aa7af5d5"
 }

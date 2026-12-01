@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT EXISTS(SELECT 1 FROM orders WHERE id=?) AS \"found!: bool\"",
+  "query": "SELECT EXISTS(SELECT 1 FROM returns WHERE id=?) AS \"found!: bool\"",
   "describe": {
     "columns": [
       {
@@ -17,5 +17,5 @@
       false
     ]
   },
-  "hash": "84643124b82a70e1af920f2d6e29b2e782458c8316f55effe0b2c1b3d0b22806"
+  "hash": "d1a78ee5d2172dbc11aabe7bf14f83a0cad26c06732d1974467a5362ab5c7995"
 }

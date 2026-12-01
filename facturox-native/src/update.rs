@@ -1,15 +1,33 @@
 use crate::{
     Draft,
     messages::{BackendHandle, InvoicePass, Loaded, Message, ReadState},
-    state::{App, Field, INVOICING_AVAILABLE, Invoicing, Screen},
+    state::{App, Field, INVOICING_AVAILABLE, Invoicing, ReturnDraft, Screen},
 };
 use facturox_core::{
     backend::{Backend, Receipt, RecordedOrder, Request},
-    domain::{Command, Event, Product},
+    domain::{Command, Event, Product, ReturnLine},
     error::{ExecuteError, StorageError},
     fiscal::FiscalStatus,
 };
 use iced::{Task, widget};
+
+pub fn return_quantity(value: &str) -> Result<i64, &'static str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(0);
+    }
+    value
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 0)
+        .ok_or("Enter nonnegative whole-unit quantities")
+}
+
+pub fn exceeds_returnable(resaleable: i64, damaged: i64, remaining: i64) -> bool {
+    resaleable
+        .checked_add(damaged)
+        .is_none_or(|total| total > remaining)
+}
 
 pub fn pesos(value: &str) -> Result<i64, String> {
     let normalized = value.trim().replace(',', ".");
@@ -81,6 +99,43 @@ impl App {
         let task = app.update(Message::Open);
         (app, task)
     }
+    fn return_command(&self) -> Result<Command, &'static str> {
+        let draft = self
+            .return_draft
+            .as_ref()
+            .ok_or("Select an order to return")?;
+        let order = self
+            .history
+            .orders
+            .iter()
+            .find(|order| order.sequence == draft.sequence)
+            .ok_or("The original order is no longer visible")?;
+
+        let mut lines = Vec::new();
+        for (product_id, [resaleable, damaged]) in &draft.quantities {
+            let resaleable = return_quantity(resaleable)?;
+            let damaged = return_quantity(damaged)?;
+            if exceeds_returnable(resaleable, damaged, order.returnable(product_id)) {
+                return Err("Return quantities exceed the units remaining on the order");
+            }
+            if resaleable != 0 || damaged != 0 {
+                lines.push(ReturnLine {
+                    product_id: product_id.clone(),
+                    resaleable,
+                    damaged,
+                });
+            }
+        }
+        if lines.is_empty() || draft.reason.trim().is_empty() {
+            return Err("Enter a return quantity and a reason");
+        }
+        Ok(Command::RecordReturn {
+            id: uuid::Uuid::new_v4().to_string(),
+            order_id: order.order.id.clone(),
+            lines,
+            reason: draft.reason.trim().into(),
+        })
+    }
     fn submit(&mut self, command: Command) -> Task<Message> {
         let Some(backend) = self.backend.clone() else {
             return Task::none();
@@ -149,6 +204,7 @@ impl App {
                 };
                 InvoicePass {
                     outcome,
+                    fake_credit_notes: backend.fake_credit_notes().await,
                     read: read.await,
                 }
             },
@@ -169,8 +225,9 @@ impl App {
                 self.delta.clear();
                 self.reason.clear();
             }
+            Command::RecordReturn { .. } => self.return_draft = None,
         }
-        if receipt.events.is_empty() {
+        if receipt.events.is_empty() || matches!(request.command, Command::RecordReturn { .. }) {
             return false;
         }
         let mut next = self.inventory.clone();
@@ -188,6 +245,7 @@ impl App {
                     sequence: envelope.sequence,
                     order: order.clone(),
                     status: FiscalStatus::Pending { reason: None },
+                    returns: Vec::new(),
                 });
             }
         }
@@ -349,6 +407,9 @@ impl App {
                 let again = self.invoicing == Invoicing::RunningThenAgain;
                 self.invoicing = Invoicing::Idle;
                 self.invoice_error.clear();
+                if let Ok(notes) = pass.fake_credit_notes {
+                    self.fake_credit_notes = notes;
+                }
                 match pass.read {
                     Ok((statuses, backlog)) => {
                         for (sequence, status) in statuses {
@@ -464,6 +525,29 @@ impl App {
                 }
             }
             other if self.editable() => match other {
+                Message::BeginReturn(sequence) => {
+                    self.return_draft = Some(ReturnDraft {
+                        sequence,
+                        ..ReturnDraft::default()
+                    });
+                }
+                Message::CancelReturn => self.return_draft = None,
+                Message::ReturnQuantity(id, damaged, mut value) => {
+                    value.retain(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | ' ' | '\''));
+                    if let Some(draft) = &mut self.return_draft {
+                        let [resaleable, non_resaleable] = draft.quantities.entry(id).or_default();
+                        *(if damaged { non_resaleable } else { resaleable }) = value;
+                    }
+                }
+                Message::ReturnReason(reason) => {
+                    if let Some(draft) = &mut self.return_draft {
+                        draft.reason = reason;
+                    }
+                }
+                Message::SubmitReturn => match self.return_command() {
+                    Ok(command) => return self.submit(command),
+                    Err(error) => self.error = error.into(),
+                },
                 Message::Checkout if !self.draft.lines.is_empty() => {
                     if let Some(payment_method) = self.draft.payment_method {
                         return self.submit(Command::CommitOrder {

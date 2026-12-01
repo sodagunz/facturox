@@ -30,7 +30,7 @@ Plans 01–09 are in `done/`; 09 is an agreed design. For the older plans, that 
 | [09](../done/09-domain-and-event-model.md) | Domain/event/consistency model (agreed) | Current baseline |
 | [10](../done/10-payment-method-checkout.md) | Cash / Card / MP selection through checkout and history (done, PR #22) | 09 |
 | [11](../done/11-durable-recovery-and-fiscal-intent.md) | Local restart checks and visible fiscal backlog with fake adapter (done; invoice snapshots and buyer details moved to 13, register receipts to 14) | 10 |
-| [12](12-returns-and-corrections.md) | Linked returns and fiscal correction intent | 11 |
+| [12](../done/12-returns-and-corrections.md) | Linked returns and simulated credit notes (done) | 11 |
 | [13](13-arca-homologacion.md) | Official-source contract review, WSAA/WSFEv1 homologación | 11; correction cases from 12 before completing returns integration |
 | [14](14-production-readiness.md) | Archives, rendering/printing, backups and launch rehearsals | 10–13 |
 | [15](15-i18n.md) | Desktop UI in en-US and es-AR | Existing desktop UI; can run in parallel |

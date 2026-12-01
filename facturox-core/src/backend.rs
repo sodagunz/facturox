@@ -8,7 +8,7 @@ mod invoicing;
 #[path = "tests.rs"]
 mod tests;
 use crate::{
-    domain::{Command, Event, EventEnvelope, Inventory, Order},
+    domain::{Command, Event, EventEnvelope, Inventory, Order, Return, ReturnBalance},
     error::{ExecuteError, Rejection, SettingsError, StorageError},
     fiscal::FiscalStatus,
     stored,
@@ -16,6 +16,7 @@ use crate::{
 pub use invoicing::FiscalBacklog;
 use sqlx::{Connection, SqliteConnection};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -41,6 +42,21 @@ pub struct RecordedOrder {
     pub sequence: i64,
     pub order: Order,
     pub status: FiscalStatus,
+    /// Returns recorded against this order, oldest first.
+    pub returns: Vec<Return>,
+}
+impl RecordedOrder {
+    /// Units of a product that can still be returned from this order.
+    #[must_use]
+    pub fn returnable(&self, product_id: &str) -> i64 {
+        let mut balance = ReturnBalance::new(&self.order);
+        for returned in &self.returns {
+            if balance.record(returned).is_err() {
+                return 0;
+            }
+        }
+        balance.remaining(product_id).unwrap_or(0)
+    }
 }
 /// Recorded orders, most recently committed first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -133,7 +149,12 @@ impl EventRow {
         let event = stored::decode_event(&payload)?;
         if self.occurred_at < 0
             || self.operation_id.trim().is_empty()
-            || matches!(&event, Event::OrderCommitted(order) if order.created_at != self.occurred_at)
+            || matches!(
+                &event,
+                Event::OrderCommitted(Order { created_at, .. })
+                | Event::ReturnRecorded(Return { created_at, .. })
+                    if *created_at != self.occurred_at
+            )
         {
             return Err(corrupt("Invalid event recording metadata"));
         }
@@ -150,11 +171,19 @@ struct OrderIndexRow {
     sequence: i64,
     id: String,
 }
+#[derive(PartialEq, Eq)]
+struct ReturnIndexRow {
+    sequence: i64,
+    id: String,
+    order_sequence: i64,
+}
 /// State derived from the fully checked event log.
 struct Log {
     inventory: Inventory,
     /// What the `orders` index must contain.
     orders: Vec<OrderIndexRow>,
+    /// What the `returns` index must contain.
+    returns: Vec<ReturnIndexRow>,
     /// What `fiscal_status` must contain.
     fiscal: Vec<invoicing::StatusRow>,
 }
@@ -194,6 +223,31 @@ async fn check_commands(
     }
     Ok(())
 }
+/// Check every return against its order and the returns before it.
+fn check_returns(events: &[EventEnvelope]) -> Result<Vec<ReturnIndexRow>, StorageError> {
+    let mut orders = BTreeMap::new();
+    let mut returns = Vec::new();
+    for envelope in events {
+        match &envelope.event {
+            Event::OrderCommitted(order) => {
+                orders.insert(&order.id, (envelope.sequence, ReturnBalance::new(order)));
+            }
+            Event::ReturnRecorded(returned) => {
+                let (order_sequence, balance) = orders
+                    .get_mut(&returned.order_id)
+                    .ok_or_else(|| corrupt("A return has no earlier order"))?;
+                balance.record(returned).map_err(corrupt)?;
+                returns.push(ReturnIndexRow {
+                    sequence: envelope.sequence,
+                    id: returned.id.clone(),
+                    order_sequence: *order_sequence,
+                });
+            }
+            Event::ProductCreated(_) | Event::ProductQuantityAdjusted { .. } => {}
+        }
+    }
+    Ok(returns)
+}
 async fn load_log(connection: &mut SqliteConnection) -> Result<Log, StorageError> {
     let events = sqlx::query_as!(
         EventRow,
@@ -205,6 +259,7 @@ async fn load_log(connection: &mut SqliteConnection) -> Result<Log, StorageError
     .map(EventRow::decode)
     .collect::<Result<Vec<_>, _>>()?;
     check_commands(&mut *connection, &events).await?;
+    let returns = check_returns(&events)?;
     let fiscal = invoicing::check_log(connection, &events, cfg!(debug_assertions)).await?;
     let mut inventory = Inventory::default();
     let mut orders = Vec::new();
@@ -223,6 +278,7 @@ async fn load_log(connection: &mut SqliteConnection) -> Result<Log, StorageError
     Ok(Log {
         inventory,
         orders,
+        returns,
         fiscal,
     })
 }
@@ -236,7 +292,15 @@ async fn projections_intact(
     )
     .fetch_all(&mut *connection)
     .await?;
-    Ok(actual == expected.orders && invoicing::status_intact(connection, &expected.fiscal).await?)
+    let returns = sqlx::query_as!(
+        ReturnIndexRow,
+        "SELECT sequence, id, order_sequence FROM returns ORDER BY sequence"
+    )
+    .fetch_all(&mut *connection)
+    .await?;
+    Ok(actual == expected.orders
+        && returns == expected.returns
+        && invoicing::status_intact(connection, &expected.fiscal).await?)
 }
 /// Reload state after another writer. Never repairs: that only happens on open
 /// or through an explicit rebuild.
@@ -261,6 +325,114 @@ async fn index_order(
         .rows_affected();
     require_one_row(changed, "order index")
 }
+/// Write one `returns` row, for both new commands and rebuilds.
+async fn index_return(
+    connection: &mut SqliteConnection,
+    row: &ReturnIndexRow,
+) -> Result<(), StorageError> {
+    let changed = sqlx::query!(
+        "INSERT INTO returns(sequence,id,order_sequence) VALUES(?,?,?)",
+        row.sequence,
+        row.id,
+        row.order_sequence
+    )
+    .execute(connection)
+    .await?
+    .rows_affected();
+    require_one_row(changed, "return index")
+}
+async fn load_order(
+    connection: &mut SqliteConnection,
+    sequence: i64,
+) -> Result<Order, StorageError> {
+    let row = sqlx::query_as!(
+        EventRow,
+        "SELECT sequence, CASE WHEN json_valid(payload, 8) THEN json(payload) END AS \"payload?: String\", occurred_at, operation_id FROM inventory_events WHERE sequence=?",
+        sequence
+    )
+    .fetch_one(connection)
+    .await?;
+    match row.decode()?.event {
+        Event::OrderCommitted(order) => Ok(order),
+        _ => Err(corrupt("An order reference points to another event type")),
+    }
+}
+/// Read `(order sequence, return)` for a range of orders, oldest return first.
+async fn load_returns(
+    connection: &mut SqliteConnection,
+    from: i64,
+    to: i64,
+) -> Result<Vec<(i64, Return)>, StorageError> {
+    let rows = sqlx::query!(
+        "SELECT r.order_sequence, e.sequence AS \"sequence!\", CASE WHEN json_valid(e.payload, 8) THEN json(e.payload) END AS \"payload?: String\", e.occurred_at, e.operation_id FROM returns r JOIN inventory_events e ON e.sequence = r.sequence WHERE r.order_sequence BETWEEN ? AND ? ORDER BY r.sequence",
+        from,
+        to
+    )
+    .fetch_all(connection)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let event = EventRow {
+                sequence: row.sequence,
+                payload: row.payload,
+                occurred_at: row.occurred_at,
+                operation_id: row.operation_id,
+            };
+            match event.decode()?.event {
+                Event::ReturnRecorded(returned) => Ok((row.order_sequence, returned)),
+                _ => Err(corrupt("The return index points to another event type")),
+            }
+        })
+        .collect()
+}
+async fn find_order(
+    connection: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<i64>, StorageError> {
+    Ok(
+        sqlx::query_scalar!("SELECT sequence FROM orders WHERE id=?", id)
+            .fetch_optional(connection)
+            .await?,
+    )
+}
+/// Check the limits that need recorded history. Must run under the write lock.
+/// Returns why the command is rejected, if it is.
+async fn check_history(
+    connection: &mut SqliteConnection,
+    command: &Command,
+) -> Result<Option<Rejection>, StorageError> {
+    match command {
+        Command::CommitOrder { id, .. } => Ok(find_order(connection, id)
+            .await?
+            .map(|_| Rejection::DuplicateOrder)),
+        Command::RecordReturn {
+            id,
+            order_id,
+            lines,
+            ..
+        } => {
+            if sqlx::query_scalar!(
+                "SELECT EXISTS(SELECT 1 FROM returns WHERE id=?) AS \"found!: bool\"",
+                id
+            )
+            .fetch_one(&mut *connection)
+            .await?
+            {
+                return Ok(Some(Rejection::DuplicateReturn));
+            }
+            let Some(sequence) = find_order(&mut *connection, order_id).await? else {
+                return Ok(Some(Rejection::UnknownOrder));
+            };
+            let order = load_order(&mut *connection, sequence).await?;
+            let mut balance = ReturnBalance::new(&order);
+            for (_, earlier) in load_returns(connection, sequence, sequence).await? {
+                balance.record(&earlier).map_err(corrupt)?;
+            }
+            Ok(balance.check(lines).err().map(Rejection::Command))
+        }
+        Command::CreateProduct { .. } | Command::AdjustProductQuantity { .. } => Ok(None),
+    }
+}
 /// Current time from SQLite, in Unix epoch milliseconds.
 async fn now(connection: &mut SqliteConnection) -> Result<i64, StorageError> {
     Ok(sqlx::query_scalar!(
@@ -281,9 +453,15 @@ async fn rebuild(connection: &mut SqliteConnection) -> Result<Inventory, Storage
     sqlx::query!("DELETE FROM fiscal_status")
         .execute(&mut *tx)
         .await?;
+    sqlx::query!("DELETE FROM returns")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query!("DELETE FROM orders").execute(&mut *tx).await?;
     for order in &log.orders {
         index_order(&mut tx, order.sequence, &order.id).await?;
+    }
+    for row in &log.returns {
+        index_return(&mut tx, row).await?;
     }
     for row in &log.fiscal {
         invoicing::insert_status(&mut tx, row).await?;
@@ -345,9 +523,26 @@ async fn append(
         .await?
         .rows_affected();
         require_one_row(changed, "event")?;
-        if let Event::OrderCommitted(order) = &event {
-            index_order(&mut *connection, sequence, &order.id).await?;
-            invoicing::record_intent(&mut *connection, sequence, order, occurred_at).await?;
+        match &event {
+            Event::OrderCommitted(order) => {
+                index_order(&mut *connection, sequence, &order.id).await?;
+                invoicing::record_intent(&mut *connection, sequence, order, occurred_at).await?;
+            }
+            Event::ReturnRecorded(returned) => {
+                let order_sequence = find_order(&mut *connection, &returned.order_id)
+                    .await?
+                    .ok_or_else(|| corrupt("A return has no earlier order"))?;
+                let order = load_order(&mut *connection, order_sequence).await?;
+                let row = ReturnIndexRow {
+                    sequence,
+                    id: returned.id.clone(),
+                    order_sequence,
+                };
+                index_return(&mut *connection, &row).await?;
+                invoicing::record_correction(&mut *connection, &order, returned, order_sequence)
+                    .await?;
+            }
+            Event::ProductCreated(_) | Event::ProductQuantityAdjusted { .. } => {}
         }
         events.push(EventEnvelope {
             sequence,
@@ -412,17 +607,8 @@ async fn prepare(
     } else {
         cached.clone()
     };
-    if let Command::CommitOrder { id, .. } = &request.command
-        && sqlx::query_scalar!(
-            "SELECT EXISTS(SELECT 1 FROM orders WHERE id=?) AS \"found!: bool\"",
-            id
-        )
-        .fetch_one(&mut *connection)
-        .await?
-    {
-        return Ok(Prepared::Settled(Err(ExecuteError::Rejected(
-            Rejection::DuplicateOrder,
-        ))));
+    if let Some(rejection) = check_history(&mut *connection, &request.command).await? {
+        return Ok(Prepared::Settled(Err(ExecuteError::Rejected(rejection))));
     }
     let occurred_at = now(&mut *connection).await?;
     let decided = match inventory.decide(&request.command, occurred_at) {
@@ -575,6 +761,10 @@ impl Backend {
         let mut statuses = invoicing::statuses(&mut tx, oldest, newest)
             .await?
             .into_iter();
+        let mut returns: BTreeMap<i64, Vec<Return>> = BTreeMap::new();
+        for (order, returned) in load_returns(&mut tx, oldest, newest).await? {
+            returns.entry(order).or_default().push(returned);
+        }
         let mut orders = Vec::with_capacity(shown);
         for row in rows.into_iter().take(shown) {
             let envelope = row.decode()?;
@@ -590,6 +780,7 @@ impl Backend {
                 sequence: envelope.sequence,
                 order,
                 status,
+                returns: returns.remove(&envelope.sequence).unwrap_or_default(),
             });
         }
         let older_before = orders.last().filter(|_| more).map(|o| o.sequence);

@@ -2,7 +2,7 @@
 //! domain field cannot change stored data. Decoding rejects unknown fields and
 //! requires nullable keys to be present, so no recorded value is dropped.
 use crate::{
-    domain::{Command, Event, Order, OrderLine, PaymentMethod, Product},
+    domain::{Command, Event, Order, OrderLine, PaymentMethod, Product, Return, ReturnLine},
     error::StorageError,
     fiscal::{Authorization, AuthorizationSource, FiscalEvent, FiscalFact},
 };
@@ -48,6 +48,50 @@ struct StoredOrder {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StoredReturnLine {
+    product_id: String,
+    resaleable: i64,
+    damaged: i64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReturn {
+    id: String,
+    order_id: String,
+    lines: Vec<StoredReturnLine>,
+    reason: String,
+    created_at: i64,
+}
+impl From<ReturnLine> for StoredReturnLine {
+    fn from(line: ReturnLine) -> Self {
+        let ReturnLine {
+            product_id,
+            resaleable,
+            damaged,
+        } = line;
+        Self {
+            product_id,
+            resaleable,
+            damaged,
+        }
+    }
+}
+impl From<StoredReturnLine> for ReturnLine {
+    fn from(line: StoredReturnLine) -> Self {
+        let StoredReturnLine {
+            product_id,
+            resaleable,
+            damaged,
+        } = line;
+        Self {
+            product_id,
+            resaleable,
+            damaged,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum StoredEvent {
     ProductCreated(StoredProduct),
     ProductQuantityAdjusted {
@@ -57,6 +101,7 @@ enum StoredEvent {
         reason: Option<String>,
     },
     OrderCommitted(StoredOrder),
+    ReturnRecorded(StoredReturn),
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +120,12 @@ enum StoredCommand {
         id: String,
         lines: Vec<StoredLine>,
         payment_method: StoredPaymentMethod,
+    },
+    RecordReturn {
+        id: String,
+        order_id: String,
+        lines: Vec<StoredReturnLine>,
+        reason: String,
     },
 }
 
@@ -113,13 +164,50 @@ enum StoredFiscalFact {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredFiscalEvent {
-    order_id: String,
-    fact: StoredFiscalFact,
+enum StoredFiscalEvent {
+    Invoice {
+        order_id: String,
+        fact: StoredFiscalFact,
+    },
+    FakeCreditNoteIssued {
+        return_id: String,
+        order_id: String,
+        invoice_code: String,
+    },
+    CorrectionRecorded {
+        return_id: String,
+        order_id: String,
+        value: i64,
+    },
 }
 
 impl From<FiscalEvent> for StoredFiscalEvent {
-    fn from(FiscalEvent { order_id, fact }: FiscalEvent) -> Self {
+    fn from(event: FiscalEvent) -> Self {
+        let (order_id, fact) = match event {
+            FiscalEvent::Invoice { order_id, fact } => (order_id, fact),
+            FiscalEvent::FakeCreditNoteIssued {
+                return_id,
+                order_id,
+                invoice_code,
+            } => {
+                return Self::FakeCreditNoteIssued {
+                    return_id,
+                    order_id,
+                    invoice_code,
+                };
+            }
+            FiscalEvent::CorrectionRecorded {
+                return_id,
+                order_id,
+                value,
+            } => {
+                return Self::CorrectionRecorded {
+                    return_id,
+                    order_id,
+                    value,
+                };
+            }
+        };
         let fact = match fact {
             FiscalFact::IntentRecorded => StoredFiscalFact::IntentRecorded,
             FiscalFact::DispatchStarted { total } => StoredFiscalFact::DispatchStarted { total },
@@ -146,11 +234,36 @@ impl From<FiscalEvent> for StoredFiscalEvent {
                 },
             },
         };
-        Self { order_id, fact }
+        Self::Invoice { order_id, fact }
     }
 }
 impl From<StoredFiscalEvent> for FiscalEvent {
-    fn from(StoredFiscalEvent { order_id, fact }: StoredFiscalEvent) -> Self {
+    fn from(event: StoredFiscalEvent) -> Self {
+        let (order_id, fact) = match event {
+            StoredFiscalEvent::Invoice { order_id, fact } => (order_id, fact),
+            StoredFiscalEvent::FakeCreditNoteIssued {
+                return_id,
+                order_id,
+                invoice_code,
+            } => {
+                return Self::FakeCreditNoteIssued {
+                    return_id,
+                    order_id,
+                    invoice_code,
+                };
+            }
+            StoredFiscalEvent::CorrectionRecorded {
+                return_id,
+                order_id,
+                value,
+            } => {
+                return Self::CorrectionRecorded {
+                    return_id,
+                    order_id,
+                    value,
+                };
+            }
+        };
         let fact = match fact {
             StoredFiscalFact::IntentRecorded => FiscalFact::IntentRecorded,
             StoredFiscalFact::DispatchStarted { total } => FiscalFact::DispatchStarted { total },
@@ -180,7 +293,7 @@ impl From<StoredFiscalEvent> for FiscalEvent {
                 },
             },
         };
-        Self { order_id, fact }
+        Self::Invoice { order_id, fact }
     }
 }
 impl From<Product> for StoredProduct {
@@ -292,6 +405,19 @@ impl From<Event> for StoredEvent {
                 payment_method: payment_method.into(),
                 created_at,
             }),
+            Event::ReturnRecorded(Return {
+                id,
+                order_id,
+                lines,
+                reason,
+                created_at,
+            }) => Self::ReturnRecorded(StoredReturn {
+                id,
+                order_id,
+                lines: convert_lines(lines),
+                reason,
+                created_at,
+            }),
         }
     }
 }
@@ -317,6 +443,19 @@ impl From<StoredEvent> for Event {
                 id,
                 lines: convert_lines(lines),
                 payment_method: payment_method.into(),
+                created_at,
+            }),
+            StoredEvent::ReturnRecorded(StoredReturn {
+                id,
+                order_id,
+                lines,
+                reason,
+                created_at,
+            }) => Self::ReturnRecorded(Return {
+                id,
+                order_id,
+                lines: convert_lines(lines),
+                reason,
                 created_at,
             }),
         }
@@ -350,6 +489,17 @@ impl From<Command> for StoredCommand {
                 lines: convert_lines(lines),
                 payment_method: payment_method.into(),
             },
+            Command::RecordReturn {
+                id,
+                order_id,
+                lines,
+                reason,
+            } => Self::RecordReturn {
+                id,
+                order_id,
+                lines: convert_lines(lines),
+                reason,
+            },
         }
     }
 }
@@ -380,6 +530,17 @@ impl From<StoredCommand> for Command {
                 id,
                 lines: convert_lines(lines),
                 payment_method: payment_method.into(),
+            },
+            StoredCommand::RecordReturn {
+                id,
+                order_id,
+                lines,
+                reason,
+            } => Self::RecordReturn {
+                id,
+                order_id,
+                lines: convert_lines(lines),
+                reason,
             },
         }
     }
@@ -419,26 +580,29 @@ mod tests {
     use super::*;
 
     // Saved examples of the persisted contract. Changing one changes stored data.
-    const EVENTS: [&str; 4] = [
+    const EVENTS: [&str; 5] = [
         r#"{"ProductCreated":{"id":"p","name":"Tea","barcode":null,"price":100}}"#,
         r#"{"ProductCreated":{"id":"q","name":"Yerba","barcode":"779","price":250}}"#,
         r#"{"ProductQuantityAdjusted":{"product_id":"p","delta":-2,"reason":"Damaged"}}"#,
         r#"{"OrderCommitted":{"id":"o","lines":[{"product_id":"p","name":"Tea","unit_price":100,"quantity":2}],"payment_method":"Cash","created_at":1234}}"#,
+        r#"{"ReturnRecorded":{"id":"r","order_id":"o","lines":[{"product_id":"p","resaleable":1,"damaged":0}],"reason":"Wrong item","created_at":1234}}"#,
     ];
-    const COMMANDS: [&str; 3] = [
+    const COMMANDS: [&str; 4] = [
         r#"{"CreateProduct":{"product":{"id":"p","name":"Tea","barcode":null,"price":100},"opening_quantity":3}}"#,
         r#"{"AdjustProductQuantity":{"product_id":"p","delta":5,"reason":null}}"#,
         r#"{"CommitOrder":{"id":"o","lines":[{"product_id":"p","name":"Tea","unit_price":100,"quantity":2}],"payment_method":"Mp"}}"#,
+        r#"{"RecordReturn":{"id":"r","order_id":"o","lines":[{"product_id":"p","resaleable":0,"damaged":2}],"reason":"Broken"}}"#,
     ];
 
-    const FISCAL_EVENTS: [&str; 7] = [
-        r#"{"order_id":"o","fact":"IntentRecorded"}"#,
-        r#"{"order_id":"o","fact":{"DispatchStarted":{"total":200}}}"#,
-        r#"{"order_id":"o","fact":{"NotSent":{"attempt":2,"reason":"r"}}}"#,
-        r#"{"order_id":"o","fact":{"Uncertain":{"attempt":2,"reason":"r"}}}"#,
-        r#"{"order_id":"o","fact":{"NeedsAttention":{"attempt":2,"reason":"r"}}}"#,
-        r#"{"order_id":"o","fact":{"Rejected":{"attempt":2,"reason":"r"}}}"#,
-        r#"{"order_id":"o","fact":{"Authorized":{"attempt":2,"code":"FAKE-2","source":"Fake"}}}"#,
+    const FISCAL_EVENTS: [&str; 8] = [
+        r#"{"Invoice":{"order_id":"o","fact":"IntentRecorded"}}"#,
+        r#"{"Invoice":{"order_id":"o","fact":{"DispatchStarted":{"total":200}}}}"#,
+        r#"{"Invoice":{"order_id":"o","fact":{"NotSent":{"attempt":2,"reason":"r"}}}}"#,
+        r#"{"Invoice":{"order_id":"o","fact":{"Uncertain":{"attempt":2,"reason":"r"}}}}"#,
+        r#"{"Invoice":{"order_id":"o","fact":{"NeedsAttention":{"attempt":2,"reason":"r"}}}}"#,
+        r#"{"Invoice":{"order_id":"o","fact":{"Rejected":{"attempt":2,"reason":"r"}}}}"#,
+        r#"{"Invoice":{"order_id":"o","fact":{"Authorized":{"attempt":2,"code":"FAKE-2","source":"Fake"}}}}"#,
+        r#"{"CorrectionRecorded":{"return_id":"r","order_id":"o","value":100}}"#,
     ];
 
     #[test]

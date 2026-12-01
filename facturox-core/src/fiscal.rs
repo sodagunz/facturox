@@ -119,11 +119,52 @@ impl FiscalStatus {
     }
 }
 
+/// What must happen before a return's fiscal correction can be resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CorrectionStep {
+    /// The original invoice has not been issued yet.
+    WaitForInvoice,
+    /// Cash: find out which document, if any, the register issued.
+    ConfirmReceipt,
+    /// The original result is unclear, conflicting or rejected.
+    ResolveInvoice,
+    /// This app has an approval for the original. Issuing is not available yet.
+    CreditNote,
+}
+impl CorrectionStep {
+    /// Choose the step from the original order. Only an authorized original can
+    /// lead to a credit note; every other status must be resolved first.
+    #[must_use]
+    pub const fn next(original: &FiscalStatus, method: PaymentMethod) -> Self {
+        match original {
+            FiscalStatus::Pending { .. } if !sends_automatically(method) => Self::ConfirmReceipt,
+            FiscalStatus::Pending { .. } => Self::WaitForInvoice,
+            FiscalStatus::Dispatching { .. }
+            | FiscalStatus::Uncertain { .. }
+            | FiscalStatus::NeedsAttention { .. }
+            | FiscalStatus::Rejected { .. } => Self::ResolveInvoice,
+            FiscalStatus::Authorized(_) => Self::CreditNote,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FiscalEvent {
-    /// Also identifies the order's intent.
-    pub order_id: String,
-    pub fact: FiscalFact,
+pub(crate) enum FiscalEvent {
+    /// A step for an order's own invoice. The order ID identifies its intent.
+    Invoice { order_id: String, fact: FiscalFact },
+    /// The obligation to resolve a return's fiscal correction. It is not a
+    /// credit note, and it never changes the original invoice's status.
+    FakeCreditNoteIssued {
+        return_id: String,
+        order_id: String,
+        invoice_code: String,
+    },
+    CorrectionRecorded {
+        return_id: String,
+        order_id: String,
+        /// Returned goods at the original prices. Zero if they were all free.
+        value: i64,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FiscalFact {

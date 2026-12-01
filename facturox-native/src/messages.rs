@@ -25,6 +25,7 @@ pub struct Loaded {
 #[derive(Debug, Clone)]
 pub struct InvoicePass {
     pub outcome: Result<(), StorageError>,
+    pub fake_credit_notes: Result<std::collections::BTreeSet<String>, StorageError>,
     pub read: Result<(Vec<(i64, FiscalStatus)>, FiscalBacklog), StorageError>,
 }
 #[derive(Debug, Clone)]
@@ -54,6 +55,11 @@ pub enum Message {
     SelectPayment(PaymentMethod),
     Discard,
     Checkout,
+    BeginReturn(i64),
+    CancelReturn,
+    ReturnQuantity(String, bool, String),
+    ReturnReason(String),
+    SubmitReturn,
     Create,
     Adjust,
     SaveCompany,

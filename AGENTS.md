@@ -1,6 +1,11 @@
 # Agent Instructions — Argentina Grocery POS
 
-Read `project-brief.md` in full before proposing architecture, tools, or implementation. The project is **pre-alpha**: the local Rust core and Iced app exist and are built one ticket at a time, following `.agents/plans/backlog/README.md`. Implement the ticket the user asks for; do not generate features beyond it. Where the brief's dated architecture text differs from this file or `docs/`, follow the newer text. Its regulatory gates still apply.
+Treat UI as facturox-native as disposable (UI), and facturox-core as valuable code. We are pre-alpha, so nuking the database is not
+an issue at all. Prioritize code quality, readability and maintainability in this early stages. Use rust patterns wherever possible.
+Work with stacked branches, and tackle the backlog items in `.agents/plans/backlog`. After completion, move them to `.agents/plans/done`.
+
+
+If in doubt about architecture tools or impl, read `project-brief.md` in full before proposing architecture, tools, or implementation. The project is **pre-alpha**: the local Rust core and Iced app exist and are built one ticket at a time, following `.agents/plans/backlog/README.md`. Implement the ticket the user asks for; do not generate features beyond it. Where the brief's dated architecture text differs from this file or `docs/`, follow the newer text. Its regulatory gates still apply.
 
 ## Mission and agreed architecture
 

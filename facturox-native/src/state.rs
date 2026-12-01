@@ -37,11 +37,18 @@ pub enum Invoicing {
     RunningThenAgain,
 }
 #[derive(Default)]
+pub struct ReturnDraft {
+    pub sequence: i64,
+    pub quantities: std::collections::BTreeMap<String, [String; 2]>,
+    pub reason: String,
+}
+#[derive(Default)]
 pub struct App {
     pub backend: Option<Backend>,
     pub inventory: Inventory,
     pub history: OrderPage,
     pub backlog: FiscalBacklog,
+    pub fake_credit_notes: std::collections::BTreeSet<String>,
     /// Invoicing is separate from `active`, so a slow service never blocks checkout.
     pub invoicing: Invoicing,
     pub invoice_error: String,
@@ -52,6 +59,7 @@ pub struct App {
     /// Kept apart from `error` so paging cannot hide a warning about locked changes.
     pub history_error: String,
     pub draft: Draft,
+    pub return_draft: Option<ReturnDraft>,
     pub pending: Option<Request>,
     pub active: Option<u64>,
     pub serial: u64,

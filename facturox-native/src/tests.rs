@@ -595,6 +595,7 @@ async fn older_orders_load_while_locked_without_hiding_the_warning() {
             created_at: 0,
         },
         status: FiscalStatus::Pending { reason: None },
+        returns: Vec::new(),
     };
     let mut app = pending();
     app.backend = Some(
@@ -784,6 +785,7 @@ fn recorded(sequence: i64, payment_method: PaymentMethod) -> facturox_core::back
             created_at: 0,
         },
         status: FiscalStatus::Pending { reason: None },
+        returns: Vec::new(),
     }
 }
 
@@ -827,6 +829,7 @@ async fn invoice_requests_need_confirmation_and_one_pass_runs_at_a_time() {
         ..FiscalBacklog::default()
     };
     let pass = InvoicePass {
+        fake_credit_notes: Ok(std::collections::BTreeSet::new()),
         outcome: Err(StorageError::Unavailable("disk".into())),
         read: Ok((
             vec![(9, rejected.clone()), (7, rejected.clone())],

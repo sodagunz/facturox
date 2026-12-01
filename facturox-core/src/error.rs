@@ -66,6 +66,10 @@ pub enum Rejection {
     MissingOperationId,
     /// Another operation already recorded an order with this ID.
     DuplicateOrder,
+    /// Another operation already recorded a return with this ID.
+    DuplicateReturn,
+    /// The return refers to an order that is not recorded.
+    UnknownOrder,
     Command(CommandError),
 }
 impl fmt::Display for Rejection {
@@ -73,6 +77,8 @@ impl fmt::Display for Rejection {
         match self {
             Self::MissingOperationId => f.write_str("Missing operation id"),
             Self::DuplicateOrder => f.write_str("An order with this id is already recorded"),
+            Self::DuplicateReturn => f.write_str("A return with this id is already recorded"),
+            Self::UnknownOrder => f.write_str("The original order is not recorded"),
             Self::Command(error) => error.fmt(f),
         }
     }

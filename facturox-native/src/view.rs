@@ -23,7 +23,7 @@ use crate::{
     messages::Message,
     payment_key, product_search,
     state::{App, Field, INVOICING_AVAILABLE, Screen},
-    update::total,
+    update::{exceeds_returnable, return_quantity, total},
 };
 use facturox_core::{backend::RecordedOrder, domain::PaymentMethod};
 use iced::{
@@ -354,6 +354,80 @@ impl App {
                 .wrap(),
             )
     }
+    fn return_form<'a>(&'a self, recorded: &'a RecordedOrder) -> Element<'a, Message> {
+        let enabled = self.editable();
+        let Some(draft) = self
+            .return_draft
+            .as_ref()
+            .filter(|draft| draft.sequence == recorded.sequence)
+        else {
+            return action(
+                "Record return",
+                Message::BeginReturn(recorded.sequence),
+                enabled
+                    && recorded
+                        .order
+                        .lines
+                        .iter()
+                        .any(|line| recorded.returnable(&line.product_id) > 0),
+            );
+        };
+        let mut form = column![text("Record return (not a refund)")].spacing(4);
+        for line in &recorded.order.lines {
+            let remaining = recorded.returnable(&line.product_id);
+            let quantities = draft.quantities.get(&line.product_id);
+            let line_enabled = enabled && remaining > 0;
+            let submit = line_enabled.then_some(Message::SubmitReturn);
+            let resaleable =
+                iced::widget::text_input(
+                    "Resaleable units",
+                    quantities.map_or("", |[value, _]| value.as_str()),
+                )
+                .on_input_maybe(line_enabled.then_some(|value| {
+                    Message::ReturnQuantity(line.product_id.clone(), false, value)
+                }))
+                .on_submit_maybe(submit.clone());
+            let damaged =
+                iced::widget::text_input(
+                    "Damaged units",
+                    quantities.map_or("", |[_, value]| value.as_str()),
+                )
+                .on_input_maybe(line_enabled.then_some(|value| {
+                    Message::ReturnQuantity(line.product_id.clone(), true, value)
+                }))
+                .on_submit_maybe(submit);
+            form = form
+                .push(text(format!("{} · {remaining} returnable", line.name)))
+                .push(row![resaleable, damaged].spacing(4));
+            if quantities.is_some_and(|[resaleable, damaged]| {
+                match (return_quantity(resaleable), return_quantity(damaged)) {
+                    (Ok(resaleable), Ok(damaged)) => {
+                        exceeds_returnable(resaleable, damaged, remaining)
+                    }
+                    _ => false,
+                }
+            }) {
+                form = form.push(text("Exceeds remaining units").style(|theme| {
+                    iced::widget::text::Style {
+                        color: Some(palette::tokens(theme).danger),
+                    }
+                }));
+            }
+        }
+        form.push(
+            iced::widget::text_input("Reason", &draft.reason)
+                .on_input_maybe(enabled.then_some(Message::ReturnReason))
+                .on_submit_maybe(enabled.then_some(Message::SubmitReturn)),
+        )
+        .push(
+            row![
+                action("Save return", Message::SubmitReturn, enabled),
+                action("Cancel", Message::CancelReturn, enabled)
+            ]
+            .spacing(4),
+        )
+        .into()
+    }
     fn history(&self) -> Element<'_, Message> {
         let mut history = column![heading("Order history")].spacing(12);
         if self.history.orders.is_empty() {
@@ -377,6 +451,47 @@ impl App {
                     "Not an authorized invoice · Order {}",
                     order.id
                 )));
+            if !recorded.returns.is_empty() {
+                use facturox_core::fiscal::CorrectionStep;
+                let next = match CorrectionStep::next(&recorded.status, order.payment_method) {
+                    CorrectionStep::WaitForInvoice => "Wait for the original invoice",
+                    CorrectionStep::ConfirmReceipt => "Confirm the original register receipt",
+                    CorrectionStep::ResolveInvoice => "Resolve the original invoice first",
+                    CorrectionStep::CreditNote => "Credit note required; issuance unavailable",
+                };
+                details = details.push(text("Recorded returns"));
+                for line in &order.lines {
+                    let remaining = recorded.returnable(&line.product_id);
+                    let returned = line.quantity.saturating_sub(remaining);
+                    if returned > 0 {
+                        details = details.push(muted(format!(
+                            "{} · {returned} of {} returned",
+                            line.name, line.quantity
+                        )));
+                    }
+                }
+                for returned in &recorded.returns {
+                    details = details.push(text(format!("{} · {}", returned.id, returned.reason)));
+                    let correction = if self.fake_credit_notes.contains(&returned.id) {
+                        "Simulated credit note issued (not a fiscal document)"
+                    } else {
+                        next
+                    };
+                    details = details.push(muted(format!("Fiscal correction: {correction}")));
+                    for line in &returned.lines {
+                        let name = order
+                            .lines
+                            .iter()
+                            .find(|sold| sold.product_id == line.product_id)
+                            .map_or(line.product_id.as_str(), |sold| sold.name.as_str());
+                        details = details.push(muted(format!(
+                            "{name} · {} resaleable · {} damaged",
+                            line.resaleable, line.damaged
+                        )));
+                    }
+                }
+            }
+            details = details.push(self.return_form(recorded));
             history = history.push(inset(self.invoice_request(recorded, details)));
         }
         if !self.history_error.is_empty() {
