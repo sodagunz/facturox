@@ -354,6 +354,61 @@ impl App {
                 .wrap(),
             )
     }
+    fn return_form<'a>(&'a self, recorded: &'a RecordedOrder) -> Element<'a, Message> {
+        let enabled = self.editable();
+        let Some(draft) = self
+            .return_draft
+            .as_ref()
+            .filter(|draft| draft.sequence == recorded.sequence)
+        else {
+            return action(
+                "Record return",
+                Message::BeginReturn(recorded.sequence),
+                enabled
+                    && recorded
+                        .order
+                        .lines
+                        .iter()
+                        .any(|line| recorded.returnable(&line.product_id) > 0),
+            );
+        };
+        let mut form = column![text("Record return (not a refund)")].spacing(4);
+        for line in &recorded.order.lines {
+            let remaining = recorded.returnable(&line.product_id);
+            let quantities = draft.quantities.get(&line.product_id);
+            let resaleable =
+                iced::widget::text_input(
+                    "Resaleable units",
+                    quantities.map_or("", |[value, _]| value.as_str()),
+                )
+                .on_input_maybe((enabled && remaining > 0).then(|| {
+                    |value| Message::ReturnQuantity(line.product_id.clone(), false, value)
+                }));
+            let damaged =
+                iced::widget::text_input(
+                    "Damaged units",
+                    quantities.map_or("", |[_, value]| value.as_str()),
+                )
+                .on_input_maybe((enabled && remaining > 0).then_some(|value| {
+                    Message::ReturnQuantity(line.product_id.clone(), true, value)
+                }));
+            form = form
+                .push(text(format!("{} · {remaining} returnable", line.name)))
+                .push(row![resaleable, damaged].spacing(4));
+        }
+        form.push(
+            iced::widget::text_input("Reason", &draft.reason)
+                .on_input_maybe(enabled.then_some(Message::ReturnReason)),
+        )
+        .push(
+            row![
+                action("Save return", Message::SubmitReturn, enabled),
+                action("Cancel", Message::CancelReturn, enabled)
+            ]
+            .spacing(4),
+        )
+        .into()
+    }
     fn history(&self) -> Element<'_, Message> {
         let mut history = column![heading("Order history")].spacing(12);
         if self.history.orders.is_empty() {
@@ -402,6 +457,7 @@ impl App {
                 }
                 details = details.push(muted(format!("Fiscal correction: {next}")));
             }
+            details = details.push(self.return_form(recorded));
             history = history.push(inset(self.invoice_request(recorded, details)));
         }
         if !self.history_error.is_empty() {
