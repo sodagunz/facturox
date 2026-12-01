@@ -1,6 +1,6 @@
 # 11 — Recover checkout and expose pending fiscal work
 
-Status: in progress on `feat-fiscal-intent`. Depends on [10](../done/10-payment-method-checkout.md) and the "before ticket 11" questions in [electronic duplicates](../../../docs/electronic-duplicates.md#pending). Build and test without live ARCA.
+Status: done on `feat-fiscal-intent`, except for work moved to later tickets. Buyer details and the other invoice snapshots are in [13](../backlog/13-arca-homologacion.md). Recording register receipts is in [14](../backlog/14-production-readiness.md). Depends on [10](10-payment-method-checkout.md) and the "before ticket 11" questions in [electronic duplicates](../../../docs/electronic-duplicates.md#pending). Build and test without live ARCA.
 
 ## Progress
 
@@ -24,7 +24,7 @@ Saving the request and marking it as dispatched are one event, `DispatchStarted`
    - Every sale still needs a fiscal document. Only who issues it differs. This is not a way to leave cash sales unreported.
    - The app **never assumes** the register issued a receipt. Each cash sale stays in a visible count until this app has an approval for it. Do not hide, expire or bulk-clear these sales.
    - The core enforces the rule (`sends_automatically`). Automatic work may look up a cash request already in progress, but never start one.
-   - **Still needed before real sales:** record the register's receipt for each cash sale (such as its point of sale and number) and reconcile them, so the count can reach zero for a proven reason. The register is not confirmed yet. If there is no reporting register, Cash must be sent automatically too. See [ticket 14](14-production-readiness.md).
+   - **Still needed before real sales:** record the register's receipt for each cash sale (such as its point of sale and number) and reconcile them, so the count can reach zero for a proven reason. The register is not confirmed yet. If there is no reporting register, Cash must be sent automatically too. See [ticket 14](../backlog/14-production-readiness.md).
 
 ## Outcome
 
