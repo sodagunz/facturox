@@ -1,7 +1,8 @@
 use crate::state::{Field, Screen};
 use facturox_core::{
-    backend::{Backend, CompanyDetails, Error, Receipt},
+    backend::{Backend, CompanyDetails, OrderPage, Receipt},
     domain::Inventory,
+    error::{ExecuteError, SettingsError, StorageError},
 };
 #[derive(Clone)]
 pub struct BackendHandle(pub Backend);
@@ -10,15 +11,25 @@ impl std::fmt::Debug for BackendHandle {
         f.write_str("Backend")
     }
 }
-pub type Loaded = (BackendHandle, Inventory, CompanyDetails, bool);
+/// Local read state, reloaded together after missing committed events.
+pub type ReadState = (Inventory, OrderPage);
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub backend: BackendHandle,
+    pub read: ReadState,
+    pub company: CompanyDetails,
+    pub dark: bool,
+}
 #[derive(Debug, Clone)]
 pub enum Message {
     Open,
-    Loaded(u64, Result<Loaded, Error>),
-    Completed(u64, String, Result<Receipt, Error>),
-    Synchronized(u64, Result<Inventory, Error>),
-    CompanySaved(u64, Result<CompanyDetails, Error>),
-    ThemeSaved(u64, Result<bool, Error>),
+    Loaded(u64, Result<Loaded, StorageError>),
+    Completed(u64, String, Result<Receipt, ExecuteError>),
+    Synchronized(u64, Result<ReadState, StorageError>),
+    LoadOlder,
+    OlderLoaded(u64, Result<OrderPage, StorageError>),
+    CompanySaved(u64, Result<CompanyDetails, SettingsError>),
+    ThemeSaved(u64, Result<bool, StorageError>),
     Edit(Field, String),
     Navigate(Screen),
     Select(String),

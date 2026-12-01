@@ -1,14 +1,15 @@
 //! Private persistence boundary.
+use crate::error::StorageError;
 use sqlx::{
     Connection, SqliteConnection,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
 };
 use std::{path::Path, time::Duration};
-pub async fn open(path: &Path) -> Result<SqliteConnection, String> {
+pub async fn open(path: &Path) -> Result<SqliteConnection, StorageError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| StorageError::Unavailable(error.to_string()))?;
     }
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -17,12 +18,9 @@ pub async fn open(path: &Path) -> Result<SqliteConnection, String> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .busy_timeout(Duration::from_secs(5));
-    let mut connection = SqliteConnection::connect_with(&options)
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut connection = SqliteConnection::connect_with(&options).await?;
     sqlx::migrate!("./migrations")
         .run_direct(None, &mut connection, false)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
     Ok(connection)
 }

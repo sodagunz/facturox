@@ -5,8 +5,9 @@ use crate::{
     update::{pesos, total},
 };
 use facturox_core::{
-    backend::{Error, Receipt, Request},
-    domain::{Command, Product},
+    backend::{Receipt, Request},
+    domain::{Command, CommandError, Product},
+    error::{ExecuteError, Rejection, SettingsError, StorageError},
 };
 fn pending() -> App {
     App {
@@ -22,6 +23,15 @@ fn pending() -> App {
         ..App::default()
     }
 }
+fn stock(app: &mut App, product: Product) {
+    let command = Command::CreateProduct {
+        product,
+        opening_quantity: 0,
+    };
+    for event in app.inventory.decide(&command, 0).unwrap() {
+        app.inventory.apply(&event).unwrap();
+    }
+}
 #[test]
 fn catalog_search_is_local_independent_and_preserves_the_draft() {
     let product = Product {
@@ -35,7 +45,7 @@ fn catalog_search_is_local_independent_and_preserves_the_draft() {
         ..App::default()
     };
     app.draft.add(&product).unwrap();
-    app.inventory.products.insert(product.id.clone(), product);
+    stock(&mut app, product);
     let before = app.draft.lines.clone();
     assert_eq!(
         app.update(Message::Edit(Field::CatalogSearch, "CAFE 001".into()))
@@ -46,7 +56,7 @@ fn catalog_search_is_local_independent_and_preserves_the_draft() {
     assert_eq!(app.inventory_search, "other inventory query");
     assert_eq!(app.draft.lines, before);
     assert_eq!(
-        crate::product_search::filter(app.inventory.products.values(), &app.catalog_search).len(),
+        crate::product_search::filter(app.inventory.products(), &app.catalog_search).len(),
         1
     );
     assert_eq!(
@@ -55,7 +65,7 @@ fn catalog_search_is_local_independent_and_preserves_the_draft() {
         0
     );
     assert_eq!(
-        crate::product_search::filter(app.inventory.products.values(), &app.catalog_search),
+        crate::product_search::filter(app.inventory.products(), &app.catalog_search),
         Vec::<&Product>::new()
     );
     assert_eq!(app.draft.lines, before);
@@ -79,7 +89,7 @@ fn inventory_search_is_local_and_preserves_other_editing_state() {
     assert_eq!(app.name, "Unsaved product");
     assert!(app.pending.is_none());
     assert!(app.active.is_none());
-    assert_eq!(app.inventory.order, 0);
+    assert_eq!(app.inventory.sequence(), 0);
 }
 
 #[test]
@@ -109,20 +119,19 @@ fn committed_batch_updates_frontend_once_without_reloading() {
         opening_quantity: 3,
     };
     let events = Inventory::default().decide(&command, 0).unwrap();
-    let envelopes = events
-        .iter()
+    let events = events
+        .into_iter()
         .enumerate()
         .map(|(index, event)| EventEnvelope {
-            order: i64::try_from(index).unwrap() + 1,
+            sequence: i64::try_from(index).unwrap() + 1,
             operation_id: "operation".into(),
             occurred_at: 0,
-            event: event.clone(),
+            event,
         })
         .collect();
     let receipt = Receipt {
-        order: 2,
+        sequence: 2,
         events,
-        envelopes,
     };
     let mut app = pending();
     app.pending.as_mut().unwrap().command = command;
@@ -136,11 +145,8 @@ fn committed_batch_updates_frontend_once_without_reloading() {
         .units(),
         0
     );
-    assert_eq!(app.inventory.order, 2);
-    assert_eq!(
-        app.inventory.quantities.get("p").map(|q| q.quantity),
-        Some(3)
-    );
+    assert_eq!(app.inventory.sequence(), 2);
+    assert_eq!(app.inventory.quantity("p"), Some(3));
     assert!(app.pending.is_none());
     assert!(app.active.is_none());
     assert!(!app.stale);
@@ -150,7 +156,7 @@ fn committed_batch_updates_frontend_once_without_reloading() {
             .units(),
         0
     );
-    assert_eq!(app.inventory.order, 2);
+    assert_eq!(app.inventory.sequence(), 2);
 }
 
 #[tokio::test]
@@ -197,7 +203,9 @@ async fn uncertain_committed_response_retries_identical_request_exactly_once() {
         async move {
             let receipt = backend.execute(actual).await?;
             if lose_response {
-                Err(Error::Uncertain("response lost after commit".into()))
+                Err(ExecuteError::CommitUnknown(
+                    "response lost after commit".into(),
+                ))
             } else {
                 Ok(receipt)
             }
@@ -207,22 +215,39 @@ async fn uncertain_committed_response_retries_identical_request_exactly_once() {
     .unwrap();
     assert_eq!(calls, 2);
     let snapshot = backend.snapshot().await.unwrap();
-    assert_eq!(snapshot.orders.len(), 1);
-    assert_eq!(snapshot.quantities.get("p").unwrap().quantity, 2);
-    assert_eq!(snapshot.order, receipt.order);
+    assert_eq!(backend.order_history(None).await.unwrap().orders.len(), 1);
+    assert_eq!(snapshot.quantity("p"), Some(2));
+    assert_eq!(snapshot.sequence(), receipt.sequence);
 }
 
 #[tokio::test]
 async fn recovery_is_bounded_and_does_not_retry_definite_results() {
     use crate::update::execute_with_recovery;
     for (result, expected_calls) in [
-        (Err(Error::Uncertain("disk unavailable".into())), 2),
-        (Err(Error::Rejected("invalid".into())), 1),
+        (Err(ExecuteError::CommitUnknown("disk".into())), 2),
+        (
+            Err(ExecuteError::NotCommitted(StorageError::Unavailable(
+                "locked".into(),
+            ))),
+            2,
+        ),
+        (
+            Err(ExecuteError::NotCommitted(StorageError::Corrupt(
+                "bad".into(),
+            ))),
+            1,
+        ),
+        (
+            Err(ExecuteError::Rejected(Rejection::Command(
+                CommandError::EmptyOrder,
+            ))),
+            1,
+        ),
+        (Err(ExecuteError::OperationConflict), 1),
         (
             Ok(Receipt {
-                order: 0,
+                sequence: 0,
                 events: vec![],
-                envelopes: vec![],
             }),
             1,
         ),
@@ -288,15 +313,16 @@ async fn receipt_gap_automatically_synchronizes_and_never_restores_confirmed_dra
     let token = app.active.unwrap();
     assert_eq!(app.update(Message::Checkout).units(), 0);
     let inventory = backend.snapshot().await.unwrap();
-    let _ = app.update(Message::Synchronized(token, Ok(inventory)));
+    let history = backend.order_history(None).await.unwrap();
+    let _ = app.update(Message::Synchronized(token, Ok((inventory, history))));
     assert!(app.editable());
     assert_eq!(app.error, "");
     assert_eq!(
         app.draft.lines,
         Vec::<facturox_core::domain::OrderLine>::new()
     );
-    assert_eq!(app.inventory.orders.len(), 1);
-    assert_eq!(app.inventory.quantities.get("p").unwrap().quantity, 2);
+    assert_eq!(app.history.orders.len(), 1);
+    assert_eq!(app.inventory.quantity("p"), Some(2));
 }
 
 #[test]
@@ -308,7 +334,7 @@ fn synchronization_failure_keeps_confirmed_operation_locked() {
     };
     let _ = app.update(Message::Synchronized(
         2,
-        Err(Error::Uncertain("disk".into())),
+        Err(StorageError::Unavailable("disk".into())),
     ));
     assert!(app.stale);
     assert!(app.active.is_none());
@@ -383,7 +409,7 @@ fn uncertain_result_freezes_exact_request_and_local_edits_do_not_schedule_work()
     let task = app.update(Message::Completed(
         1,
         "operation".into(),
-        Err(Error::Uncertain("disk".into())),
+        Err(ExecuteError::CommitUnknown("disk".into())),
     ));
     assert_eq!(task.units(), 0);
     let task = app.update(Message::Edit(Field::Name, "changed".into()));
@@ -412,9 +438,8 @@ fn successful_stale_receipt_without_backend_clears_draft_and_stays_locked() {
         quantity: 1,
     });
     let receipt = Receipt {
-        order: 9,
+        sequence: 9,
         events: vec![],
-        envelopes: vec![],
     };
     let _ = app.update(Message::Completed(
         1,
@@ -446,7 +471,9 @@ fn business_rejection_preserves_draft_and_company_save_errors_preserve_form() {
     let _ = app.update(Message::Completed(
         1,
         "operation".into(),
-        Err(Error::Rejected("Insufficient quantity".into())),
+        Err(ExecuteError::Rejected(Rejection::Command(
+            CommandError::InsufficientQuantity,
+        ))),
     ));
     assert_eq!(app.draft.lines, lines);
     assert!(!app.stale);
@@ -455,7 +482,10 @@ fn business_rejection_preserves_draft_and_company_save_errors_preserve_form() {
     app.active = Some(2);
     let _ = app.update(Message::CompanySaved(
         2,
-        Err(Error::Rejected("invalid".into())),
+        Err(SettingsError::InvalidField {
+            field: "Contact",
+            max_chars: 200,
+        }),
     ));
     assert_eq!(app.company.business_name, "Unsaved business");
 }
@@ -475,7 +505,7 @@ fn local_edits_and_unit_changes_schedule_no_tasks() {
         barcode: None,
         price: 100,
     };
-    app.inventory.products.insert(product.id.clone(), product);
+    stock(&mut app, product);
     assert_eq!(app.update(Message::Add("p".into())).units(), 0);
     assert_eq!(app.update(Message::Add("p".into())).units(), 0);
     assert_eq!(total(&app.draft), Ok(200));
@@ -494,4 +524,104 @@ fn local_edits_and_unit_changes_schedule_no_tasks() {
         Some(i64::MAX)
     );
     assert_ne!(app.error, "");
+}
+
+#[tokio::test]
+async fn failed_retry_cannot_settle_an_unknown_commit() {
+    use crate::update::execute_with_recovery;
+    let mut results = vec![
+        Err(ExecuteError::NotCommitted(StorageError::Unavailable(
+            "locked".into(),
+        ))),
+        Err(ExecuteError::CommitUnknown("io".into())),
+    ];
+    let result = execute_with_recovery(pending().pending.unwrap(), |_| {
+        std::future::ready(results.pop().unwrap())
+    })
+    .await;
+    assert!(matches!(result, Err(ExecuteError::CommitUnknown(_))));
+    assert_eq!(results.len(), 0);
+}
+
+#[test]
+fn only_definitely_unsaved_results_unlock_editing() {
+    let unavailable = StorageError::Unavailable("locked".into());
+    for (error, unlocks) in [
+        (ExecuteError::NotCommitted(unavailable.clone()), true),
+        (
+            ExecuteError::Rejected(Rejection::Command(CommandError::StalePrice)),
+            true,
+        ),
+        (ExecuteError::CommitUnknown("io".into()), false),
+        (ExecuteError::OperationConflict, false),
+        (ExecuteError::RecordedUnreadable(unavailable), false),
+    ] {
+        let mut app = pending();
+        app.draft.lines.push(facturox_core::domain::OrderLine {
+            product_id: "p".into(),
+            name: "Tea".into(),
+            unit_price: 100,
+            quantity: 1,
+        });
+        let _ = app.update(Message::Completed(1, "operation".into(), Err(error)));
+        assert_eq!(app.pending.is_none(), unlocks);
+        assert_eq!(app.draft.lines.len(), 1);
+        assert_ne!(app.error, "");
+    }
+}
+
+#[tokio::test]
+async fn older_orders_load_while_locked_without_hiding_the_warning() {
+    use facturox_core::{
+        backend::{Backend, OrderPage, RecordedOrder},
+        domain::Order,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let recorded = |sequence| RecordedOrder {
+        sequence,
+        order: Order {
+            id: sequence.to_string(),
+            lines: vec![],
+            created_at: 0,
+        },
+    };
+    let mut app = pending();
+    app.backend = Some(
+        Backend::open(directory.path().join("test.sqlite"))
+            .await
+            .unwrap(),
+    );
+    app.history = OrderPage {
+        orders: vec![recorded(9)],
+        older_before: Some(9),
+    };
+    let _ = app.update(Message::Completed(
+        1,
+        "operation".into(),
+        Err(ExecuteError::CommitUnknown("io".into())),
+    ));
+    let warning = app.error.clone();
+    assert_eq!(app.update(Message::LoadOlder).units(), 1);
+    let token = app.active.unwrap();
+    let _ = app.update(Message::OlderLoaded(
+        token,
+        Err(StorageError::Unavailable("disk".into())),
+    ));
+    assert_ne!(app.history_error, "");
+    assert_eq!(app.history.older_before, Some(9));
+    let _ = app.update(Message::LoadOlder);
+    let token = app.active.unwrap();
+    let page = OrderPage {
+        orders: vec![recorded(4)],
+        older_before: None,
+    };
+    let _ = app.update(Message::OlderLoaded(token, Ok(page.clone())));
+    let _ = app.update(Message::OlderLoaded(token, Ok(page)));
+    let sequences: Vec<_> = app.history.orders.iter().map(|o| o.sequence).collect();
+    assert_eq!(sequences, [9, 4]);
+    assert_eq!(app.history_error, "");
+    assert_eq!(app.error, warning);
+    assert!(app.pending.is_some());
+    assert!(!app.editable());
+    assert_eq!(app.update(Message::LoadOlder).units(), 0);
 }

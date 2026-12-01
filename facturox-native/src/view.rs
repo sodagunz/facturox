@@ -88,8 +88,7 @@ impl App {
     }
     fn product_picker(&self) -> Element<'_, Message> {
         let enabled = self.editable();
-        let matches =
-            product_search::filter(self.inventory.products.values(), &self.catalog_search);
+        let matches = product_search::filter(self.inventory.products(), &self.catalog_search);
         let products = column![
             heading("Available products"),
             input(
@@ -101,24 +100,20 @@ impl App {
             muted(format!(
                 "{} of {} products",
                 matches.len(),
-                self.inventory.products.len()
+                self.inventory.products().len()
             )),
         ]
         .spacing(12);
         let mut listing = column![].spacing(12);
         if matches.is_empty() {
-            listing = listing.push(muted(if self.inventory.products.is_empty() {
+            listing = listing.push(muted(if self.inventory.products().len() == 0 {
                 "Create your first product in Manage inventory."
             } else {
                 "No matching products. Try a different name or barcode."
             }));
         }
         for product in matches {
-            let quantity = self
-                .inventory
-                .quantities
-                .get(&product.id)
-                .map_or(0, |q| q.quantity);
+            let quantity = self.inventory.quantity(&product.id).unwrap_or(0);
             listing = listing.push(inset(
                 row![
                     column![
@@ -215,18 +210,27 @@ impl App {
     }
     fn history(&self) -> Element<'_, Message> {
         let mut history = column![heading("Order history")].spacing(12);
-        let mut orders: Vec<_> = self.inventory.orders.values().collect();
-        orders.sort_by_key(|order| std::cmp::Reverse(order.created_at));
-        if orders.is_empty() {
+        if self.history.orders.is_empty() {
             history = history.push(muted("Recorded local orders will appear here."));
         }
-        for order in orders {
+        for recorded in &self.history.orders {
+            let order = &recorded.order;
             history = history.push(inset(text(format!(
                 "{} · {} · Unix ms {} · Pending fiscal issuance",
                 order.id,
-                order.total().map_or_else(|error| error, money),
+                order.total().map_or_else(|error| error.to_string(), money),
                 order.created_at
             ))));
+        }
+        if !self.history_error.is_empty() {
+            history = history.push(text(&self.history_error));
+        }
+        if self.history.older_before.is_some() {
+            history = history.push(action(
+                "Load older orders",
+                Message::LoadOlder,
+                self.backend.is_some() && self.active.is_none(),
+            ));
         }
         card(history)
     }
@@ -237,8 +241,7 @@ impl App {
             input("Product name", &self.name, Field::Name, enabled),
         ]
         .spacing(14);
-        if let Some(matches) =
-            product_matches(self.inventory.products.values(), &self.name, &self.barcode)
+        if let Some(matches) = product_matches(self.inventory.products(), &self.name, &self.barcode)
         {
             form = form.push(matches);
         }
@@ -267,8 +270,7 @@ impl App {
 
     fn adjust_product_quantity(&self) -> Element<'_, Message> {
         let enabled = self.editable();
-        let matches =
-            product_search::filter(self.inventory.products.values(), &self.inventory_search);
+        let matches = product_search::filter(self.inventory.products(), &self.inventory_search);
         let mut adjust = column![
             heading("Adjust inventory"),
             input(
@@ -280,24 +282,20 @@ impl App {
             muted(format!(
                 "{} of {} products",
                 matches.len(),
-                self.inventory.products.len()
+                self.inventory.products().len()
             )),
         ]
         .spacing(12);
         let mut listing = column![].spacing(8);
         if matches.is_empty() {
-            listing = listing.push(muted(if self.inventory.products.is_empty() {
+            listing = listing.push(muted(if self.inventory.products().len() == 0 {
                 "No products yet. Create your first product alongside."
             } else {
                 "No matching products. Try a different name or barcode."
             }));
         }
         for product in matches {
-            let quantity = self
-                .inventory
-                .quantities
-                .get(&product.id)
-                .map_or(0, |q| q.quantity);
+            let quantity = self.inventory.quantity(&product.id).unwrap_or(0);
             listing = listing.push(selected(
                 format!(
                     "{}{} · {quantity} units",
@@ -317,7 +315,7 @@ impl App {
         if let Some(product) = self
             .selected
             .as_ref()
-            .and_then(|id| self.inventory.products.get(id))
+            .and_then(|id| self.inventory.product(id))
         {
             adjust = adjust.push(inset(text(format!("Adjusting: {}", product.name))));
         }

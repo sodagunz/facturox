@@ -1,21 +1,21 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT COALESCE(MAX(\"order\"), 0) AS \"head!: i64\" FROM inventory_events",
+  "query": "SELECT EXISTS(SELECT 1 FROM orders WHERE id=?) AS \"found!: bool\"",
   "describe": {
     "columns": [
       {
-        "name": "head!: i64",
+        "name": "found!: bool",
         "ordinal": 0,
         "type_info": "Integer",
         "origin": "Expression"
       }
     ],
     "parameters": {
-      "Right": 0
+      "Right": 1
     },
     "nullable": [
       false
     ]
   },
-  "hash": "f70fc42f3e6e106c42432edc0f6b6af247d09d35597196a08924434341eb8204"
+  "hash": "84643124b82a70e1af920f2d6e29b2e782458c8316f55effe0b2c1b3d0b22806"
 }

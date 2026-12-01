@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO inventory_events(sequence,payload,occurred_at,operation_id) VALUES(?,jsonb(?),?,?)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "27d8128d4512e2c2b787f9598a941110dea0a8c49da89e644e08ec1dd2903e23"
+}

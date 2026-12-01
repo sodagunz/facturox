@@ -2,3 +2,5 @@
 pub mod backend;
 mod database;
 pub mod domain;
+pub mod error;
+mod stored;

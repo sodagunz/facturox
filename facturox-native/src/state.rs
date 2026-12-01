@@ -1,5 +1,5 @@
 use facturox_core::{
-    backend::{Backend, CompanyDetails, Request},
+    backend::{Backend, CompanyDetails, OrderPage, Request},
     domain::Inventory,
 };
 
@@ -32,6 +32,9 @@ pub enum Field {
 pub struct App {
     pub backend: Option<Backend>,
     pub inventory: Inventory,
+    pub history: OrderPage,
+    /// Kept apart from `error` so paging cannot hide a warning about locked changes.
+    pub history_error: String,
     pub draft: Draft,
     pub pending: Option<Request>,
     pub active: Option<u64>,

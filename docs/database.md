@@ -4,26 +4,39 @@ SQLite persistence is private to `facturox-core`. The application opens one back
 
 ## Inventory events and transactions
 
-The authoritative `inventory_events` table is one contiguous Inventory event sequence. Each row records its `"order"`, command identifier, recording timestamp and JSONB payload. The `order` field is an event position, not a schema version; SQL must quote it because it is a keyword. Gaps, unknown event types and invalid payloads fail closed. No schema-version fields are stored.
+The authoritative `inventory_events` table is one contiguous Inventory event sequence. Each row records its `sequence`, command identifier, recording timestamp and JSONB payload. `sequence` is an event position, not a schema version. Gaps, unknown event types, unknown or missing payload fields and invalid payloads fail closed. No schema-version fields are stored. The private `stored` module owns the JSON format separately from domain types; its saved examples are tests of that format. Nullable keys must be present.
 
-`BEGIN IMMEDIATE` covers the event-head check, authoritative domain decision, event append, required projections and operation receipt. The backend stages changes in memory and publishes them only after commit succeeds. It replays when opening the database or detecting another writer's event position; normal commands use the committed in-memory aggregate. An order's timestamp is captured once by the backend and replayed as data, not recomputed.
+`BEGIN IMMEDIATE` covers the event-head check, authoritative domain decision, event append, order index and command record. The backend stages changes in memory and publishes them only after commit succeeds. It replays when opening the database or detecting another writer's event position; normal commands use the committed in-memory aggregate, which holds products and quantities but no past orders. An order's timestamp is captured once by the backend and replayed as data, not recomputed.
 
-Product creation and its optional opening ProductQuantity adjustment form one atomic event batch. `OrderCreated` records its line snapshots and directly deducts those quantities; there is no separate deduction event. `Backend::rebuild_projections` rebuilds catalog, quantities and orders atomically without changing operation deduplication records. Company details and appearance are stored separately from Inventory events.
+Product creation and its optional opening ProductQuantity adjustment form one atomic event batch. `OrderCreated` records its line snapshots and directly deducts those quantities; there is no separate deduction event. Products and quantities have no table: they come only from events. Company details and appearance are stored separately from Inventory events.
 
-Exact retries compare the serialized typed request (operation ID and command) and return the original stored receipt. Reusing an operation ID for changed contents is rejected. Storage/commit errors are conservatively uncertain. The frontend retries once with the identical request; if uncertainty persists, it retains the request and locks changes. Recovery is internal, not a manual retry protocol. A definite business rejection means the command was not committed; the UI preserves the draft for editing. Commands do not require a caller revision or a conflict-refresh handshake. A confirmed draft is cleared before automatic resynchronization after missing committed events. Failed synchronization leaves changes locked and shows a data error.
+`orders` is a rebuildable index (`sequence`, `id`) of `OrderCreated` events, not a second copy of them. It serves history pages of 50 orders in commit order, newest first, and duplicate order ID checks. Opening the app checks it against the log. If only the index is wrong, the app rebuilds it in one transaction after the whole log passes its checks, and tells the operator. `Backend::rebuild_projections` does the same explicitly. A running backend that reloads after another writer fails instead of repairing. Every expected write must affect exactly one row, or the transaction rolls back.
 
-The event log is append-only through the application interface. Head checks assume old rows are not edited in place. Reopen or explicitly rebuild to validate the entire log after maintenance. The `products` and `orders` tables remain transactional, rebuildable read models, not additional sources of truth. `inventory_commands` stores submitted requests and receipts for exact-retry deduplication.
+Exact retries decode the recorded command strictly and compare its value, not its JSON text. The receipt is read back from the recorded event range (`first_sequence` to `last_sequence`) rather than stored. `ExecuteError` states what is known:
 
-Both `inventory_events.payload` and `orders.payload` are SQLite JSONB BLOBs. Rust serializes JSON text, writes it through `jsonb(?)`, and reads event payloads through `json(payload)` before Serde deserialization. SQLite's binary encoding is opaque to Rust; it is not UTF-8 JSON bytes. Command requests and receipts remain JSON text.
+| Result | Meaning | Frontend |
+|---|---|---|
+| `Rejected` | Refused; this operation is not recorded | Keep draft, unlock |
+| `NotCommitted` | This attempt failed before COMMIT. Says nothing about earlier attempts | Keep draft, unlock; retry once first if storage was unavailable |
+| `CommitUnknown` | COMMIT failed or its outcome is unclear | Retry the identical request once, then lock |
+| `OperationConflict` | The ID is recorded with different contents | Lock |
+| `RecordedUnreadable` | The ID is recorded but its record cannot be read | Lock |
+
+If a retry after `CommitUnknown` returns `NotCommitted`, the overall result is still unknown. Errors are classified by phase in `Backend::execute`; do not add automatic conversions into `ExecuteError`. Other calls return `StorageError`, which separates unavailable, corrupt and incompatible databases. Older history can be loaded while changes are locked. Commands do not require a caller revision or a conflict-refresh handshake. A confirmed draft is cleared before automatic resynchronization after missing committed events. Failed synchronization leaves changes locked and shows a data error.
+
+Triggers block updates, deletes and replacement of rows in `inventory_events` and `inventory_commands`, and events must be appended in sequence. This prevents accidental edits, not deliberate tampering. On open, replay and rebuild, command ranges must cover the whole log exactly once, which detects missing tail events even within a batch. It **cannot** detect an old restore, or a tail whose commands were removed too; that needs a separate trusted checkpoint. Head checks assume old rows are not edited in place. Reopen or explicitly rebuild to validate the entire log after maintenance.
+
+`inventory_events.payload` is a SQLite JSONB BLOB. Rust serializes JSON text, writes it through `jsonb(?)`, and reads it back through `json(payload)` after checking `json_valid(payload, 8)`. SQLite's binary encoding is opaque to Rust; it is not UTF-8 JSON bytes. Recorded commands remain JSON text.
 
 For debugging in a SQLite shell:
 
 ```sql
-SELECT "order", operation_id, json(payload)
+SELECT sequence, operation_id, json(payload)
 FROM inventory_events
-ORDER BY "order";
+ORDER BY sequence;
 
-SELECT id, json_extract(payload, '$.lines') FROM orders;
+SELECT o.id, json_extract(e.payload, '$.OrderCreated.lines')
+FROM orders o JOIN inventory_events e USING (sequence);
 ```
 
 SQL JSON functions accept the JSONB payload directly; `json(payload)` is useful when you want readable text.
@@ -36,7 +49,7 @@ SQL JSON functions accept the JSONB payload directly; `json(payload)` is useful 
 - macOS: `~/Library/Application Support/facturox/db.sqlite`.
 - Windows: `%APPDATA%\facturox\data\db.sqlite`.
 
-The initial migration was rewritten for the single-aggregate development reset. Previous schemas are intentionally incompatible; there is no automatic deletion or conversion. Before resetting any development database, stop every process that has it open and handle its `-wal` and `-shm` sidecars together. Preserve a verified backup if any data matters. **Never use this reset workflow on real transactions**; design and verify a migration or export instead.
+The initial migration was rewritten during development, most recently for `sequence`, command event ranges and the order index. Previous schemas are intentionally incompatible; there is no automatic deletion or conversion. Before resetting any development database, stop every process that has it open and handle its `-wal` and `-shm` sidecars together. Preserve a verified backup if any data matters. **Never use this reset workflow on real transactions**; design and verify a migration or export instead.
 
 Draft orders and pending frontend requests are memory-only. After a crash or restart, inspect order history before re-entering an operation whose result was uncertain.
 
@@ -57,6 +70,6 @@ Commit the regenerated `.sqlx/` metadata with query changes. CI checks it agains
 
 ## Recovery validation
 
-Tests cover pure decisions/replay, invalid quantities and prices, duplicate lines, atomic opening batches, projection rebuilds, projection and commit failure rollback, invalid-JSONB/event and sequence-gap rejection, exact retries after reopening, current-state validation, cache synchronization, settings and independent writers competing for the final available unit. A subprocess is killed before/after commit to verify that incomplete event writes disappear and committed batches remain retryable.
+Tests cover pure decisions/replay, invalid quantities and prices, duplicate lines and order IDs, atomic opening batches, strict storage decoding at every level, order index damage and rebuilds, history paging, injected write failures and zero-row writes, commit failure, write-lock timeout, append-only guards, command/event mismatches, invalid-JSONB/event and sequence-gap rejection, incompatible schemas, exact retries after reopening, current-state validation, cache synchronization, settings and independent writers competing for the final available unit. A subprocess is killed before/after commit to verify that incomplete event writes disappear and committed batches remain retryable.
 
 Tests do not simulate disk hardware failure, power loss on every filesystem, disk-full conditions or verified off-machine restore. These remain production rehearsal gates. Back up through SQLite's backup facility or a quiesced consistent copy including required WAL state; do not copy only a live database file. Protect backups and rehearse restores before production.

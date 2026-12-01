@@ -1,11 +1,12 @@
 use crate::{
     Draft,
-    messages::{BackendHandle, Message},
+    messages::{BackendHandle, Loaded, Message, ReadState},
     state::{App, Field},
 };
 use facturox_core::{
-    backend::{Backend, Error, Receipt, Request},
-    domain::{Command, Product},
+    backend::{Backend, Receipt, RecordedOrder, Request},
+    domain::{Command, Event, Product},
+    error::{ExecuteError, StorageError},
 };
 use iced::{Task, widget};
 
@@ -39,19 +40,33 @@ pub fn total(draft: &Draft) -> Result<i64, String> {
             .ok_or_else(|| "Draft total overflow".into())
     })
 }
-// Keep the identical request across an ambiguous response, including its operation ID.
+// Retry once with the identical request, including its operation ID. A retry
+// that never reached COMMIT cannot settle an earlier unknown COMMIT.
 pub async fn execute_with_recovery<F, Fut>(
     request: Request,
     mut execute: F,
-) -> Result<Receipt, Error>
+) -> Result<Receipt, ExecuteError>
 where
     F: FnMut(Request) -> Fut,
-    Fut: std::future::Future<Output = Result<Receipt, Error>>,
+    Fut: std::future::Future<Output = Result<Receipt, ExecuteError>>,
 {
     match execute(request.clone()).await {
-        Err(Error::Uncertain(_)) => execute(request).await,
+        Err(ExecuteError::CommitUnknown(first)) => match execute(request).await {
+            Err(ExecuteError::NotCommitted(retry)) => Err(ExecuteError::CommitUnknown(format!(
+                "{first}; checking again also failed: {retry}"
+            ))),
+            result => result,
+        },
+        Err(ExecuteError::NotCommitted(StorageError::Unavailable(_))) => execute(request).await,
         result => result,
     }
+}
+
+async fn read_state(backend: &Backend) -> Result<ReadState, StorageError> {
+    Ok((
+        backend.snapshot().await?,
+        backend.order_history(None).await?,
+    ))
 }
 
 fn optional(value: &str) -> Option<String> {
@@ -91,7 +106,7 @@ impl App {
             return Task::none();
         };
         let token = self.begin();
-        Task::perform(async move { backend.snapshot().await }, move |result| {
+        Task::perform(async move { read_state(&backend).await }, move |result| {
             Message::Synchronized(token, result)
         })
     }
@@ -110,24 +125,33 @@ impl App {
                 self.reason.clear();
             }
         }
-        let mut next = self.inventory.clone();
-        if receipt.events.is_empty() || receipt.events.len() != receipt.envelopes.len() {
+        if receipt.events.is_empty() {
             return false;
         }
-        for (event, envelope) in receipt.events.iter().zip(&receipt.envelopes) {
+        let mut next = self.inventory.clone();
+        let mut orders = Vec::new();
+        for envelope in &receipt.events {
             if envelope.operation_id != request.operation_id
-                || envelope.event != *event
                 || envelope.occurred_at < 0
-                || next.order.checked_add(1) != Some(envelope.order)
-                || next.apply(event).is_err()
+                || next.sequence().checked_add(1) != Some(envelope.sequence)
+                || next.apply(&envelope.event).is_err()
             {
                 return false;
             }
+            if let Event::OrderCreated(order) = &envelope.event {
+                orders.push(RecordedOrder {
+                    sequence: envelope.sequence,
+                    order: order.clone(),
+                });
+            }
         }
-        if next.order != receipt.order {
+        if next.sequence() != receipt.sequence {
             return false;
         }
         self.inventory = next;
+        for order in orders {
+            self.history.orders.insert(0, order);
+        }
         true
     }
     #[expect(
@@ -150,10 +174,15 @@ impl App {
                 return Task::perform(
                     async {
                         let backend = Backend::open_default().await?;
-                        let inventory = backend.snapshot().await?;
+                        let read = read_state(&backend).await?;
                         let company = backend.load_company_details().await?;
                         let dark = backend.dark_theme().await?;
-                        Ok((BackendHandle(backend), inventory, company, dark))
+                        Ok(Loaded {
+                            backend: BackendHandle(backend),
+                            read,
+                            company,
+                            dark,
+                        })
                     },
                     move |result| Message::Loaded(token, result),
                 );
@@ -161,14 +190,19 @@ impl App {
             Message::Loaded(token, result) if self.active == Some(token) => {
                 self.active = None;
                 match result {
-                    Ok((backend, inventory, company, dark)) => {
-                        self.backend = Some(backend.0);
-                        self.inventory = inventory;
-                        self.company = company;
-                        self.dark = dark;
-                        self.error.clear();
+                    Ok(loaded) => {
+                        let backend = loaded.backend.0;
+                        if backend.rebuilt_on_open() {
+                            self.error = "The order history index was damaged and has been rebuilt from recorded events. No recorded sale was changed. Please report this.".into();
+                        } else {
+                            self.error.clear();
+                        }
+                        self.backend = Some(backend);
+                        (self.inventory, self.history) = loaded.read;
+                        self.company = loaded.company;
+                        self.dark = loaded.dark;
                     }
-                    Err(error) => self.error = format!("{error:?}"),
+                    Err(error) => self.error = error.to_string(),
                 }
             }
             Message::Completed(token, id, result)
@@ -185,15 +219,19 @@ impl App {
                             self.error.clear();
                         }
                     }
-                    Err(Error::Uncertain(error)) => {
-                        self.error = format!(
-                            "Operation outcome could not be confirmed: {error}. Changes are locked. Inspect recorded history before restarting or submitting this transaction again; it may already be recorded."
-                        );
-                    }
-
-                    Err(Error::Rejected(error)) => {
+                    // Nothing is recorded: keep the draft or form and unlock.
+                    Err(error @ (ExecuteError::Rejected(_) | ExecuteError::NotCommitted(_))) => {
                         self.pending = None;
-                        self.error = error;
+                        self.error = error.to_string();
+                    }
+                    Err(
+                        error @ (ExecuteError::CommitUnknown(_)
+                        | ExecuteError::OperationConflict
+                        | ExecuteError::RecordedUnreadable(_)),
+                    ) => {
+                        self.error = format!(
+                            "{error}. Changes are locked. Inspect recorded history before restarting or submitting this transaction again; it may already be recorded."
+                        );
                     }
                 }
             }
@@ -202,15 +240,41 @@ impl App {
             {
                 self.active = None;
                 match result {
-                    Ok(inventory) => {
-                        self.inventory = inventory;
+                    Ok(read) => {
+                        (self.inventory, self.history) = read;
+                        self.history_error.clear();
                         self.stale = false;
                         self.error.clear();
                     }
                     Err(error) => {
                         self.error = format!(
-                            "Operation recorded, but local data synchronization failed: {error:?}. Changes remain locked to prevent duplicate recording."
+                            "Operation recorded, but local data synchronization failed: {error}. Changes remain locked to prevent duplicate recording."
                         );
+                    }
+                }
+            }
+            // Available while changes are locked: that is when history must be inspected.
+            Message::LoadOlder if self.active.is_none() => {
+                if let (Some(backend), Some(before)) =
+                    (self.backend.clone(), self.history.older_before)
+                {
+                    let token = self.begin();
+                    return Task::perform(
+                        async move { backend.order_history(Some(before)).await },
+                        move |result| Message::OlderLoaded(token, result),
+                    );
+                }
+            }
+            Message::OlderLoaded(token, result) if self.active == Some(token) => {
+                self.active = None;
+                match result {
+                    Ok(page) => {
+                        self.history.orders.extend(page.orders);
+                        self.history.older_before = page.older_before;
+                        self.history_error.clear();
+                    }
+                    Err(error) => {
+                        self.history_error = format!("Older orders could not be loaded. {error}");
                     }
                 }
             }
@@ -222,7 +286,7 @@ impl App {
                         self.error.clear();
                     }
                     Err(error) => {
-                        self.error = format!("Company details not confirmed saved: {error:?}");
+                        self.error = format!("Company details not confirmed saved: {error}");
                     }
                 }
             }
@@ -230,7 +294,7 @@ impl App {
                 self.active = None;
                 match result {
                     Ok(dark) => self.dark = dark,
-                    Err(error) => self.error = format!("{error:?}"),
+                    Err(error) => self.error = error.to_string(),
                 }
             }
             local
@@ -271,7 +335,7 @@ impl App {
                         self.selected = Some(id);
                     }
                     Message::Add(id) => {
-                        if let Some(product) = self.inventory.products.get(&id) {
+                        if let Some(product) = self.inventory.product(&id) {
                             let mut next = self.draft.clone();
                             match next.add(product).and_then(|()| total(&next).map(|_| ())) {
                                 Ok(()) => self.draft = next,
